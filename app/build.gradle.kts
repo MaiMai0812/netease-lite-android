@@ -4,7 +4,7 @@ import java.util.Properties
 //
 // 版本口径来自用户指定（m38831）：
 //   minSdk 26（Android 8.0）/ targetSdk 36 / compileSdk 36
-//   applicationId com.netease.lite，versionCode 10，versionName 1.1.8
+//   applicationId com.netease.lite，versionCode 12，versionName 1.2.0
 // 竖屏为主且不支持横屏 —— 屏幕方向锁在 Manifest 里（screenOrientation="portrait"），
 // 这样折叠屏展开、平板横置都不会把界面拉变形。
 //
@@ -33,8 +33,8 @@ android {
         applicationId = "com.netease.lite"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.1.8"
+        versionCode = 12
+        versionName = "1.2.0"
     }
 
     androidResources {

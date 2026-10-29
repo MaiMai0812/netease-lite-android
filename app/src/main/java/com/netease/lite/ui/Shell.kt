@@ -1035,6 +1035,8 @@ fun LoginScreen(vm: AppViewModel) {
     var pwd by remember { mutableStateOf("") }
     var captcha by remember { mutableStateOf(TextFieldValue("")) }
     var byCaptcha by remember { mutableStateOf(false) }
+    // 网页版登录弹窗（用户 m46953）。
+    var webLoginOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var localErr by remember { mutableStateOf<String?>(null) }
     // 第④点：验证码冷却。0 表示可以点，>0 表示还要等多少秒。
@@ -1270,6 +1272,15 @@ fun LoginScreen(vm: AppViewModel) {
                 Spacer(Modifier.height(4.dp))
             }
             Text(
+                "用网页版登录（在网页里收 6 位验证码）",
+                color = skin.accent,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .clickable { webLoginOpen = true }
+                    .padding(8.dp),
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
                 "也可以先跳过，游客状态下每日推荐和搜索都能用。",
                 color = skin.text3,
                 fontSize = 11.5.sp,
@@ -1277,6 +1288,13 @@ fun LoginScreen(vm: AppViewModel) {
                     .clickable { vm.go(Route.Daily) }
                     .padding(8.dp),
             )
+        }
+
+        // 用户 m46953：网页版登录。App 自己发码容易被风控压到 4 位档甚至 406，
+        // 而网页那套环境被判低风险、能正常拿到 6 位码 —— 索性在应用里开个真浏览器
+        // 让用户走官方网页登录，成功后把 cookie 收回来，登录态与原生登录完全等价。
+        if (webLoginOpen) {
+            WebLoginDialog(vm) { webLoginOpen = false }
         }
 
         // 第⑥点：安全验证弹窗。
@@ -1416,6 +1434,168 @@ fun LoginScreen(vm: AppViewModel) {
                     webUrl = null
                     scope.launch { doLogin() }
                 },
+            )
+        }
+    }
+}
+
+/**
+ * 网页版登录（用户 m46953）。
+ *
+ * 背景：App 自己那条短信发码通道对出口 IP 有风控，经常只下发 4 位档、或者直接
+ * `406 操作频繁`（m46444 实测：网页与 App 打的是同一个 `/weapi/sms/captcha/sent`，
+ * 位数由服务端按风控档位决定）。网页那套环境（完整 cookie + JS 指纹）会被判低风险，
+ * 能正常收到 6 位码。
+ *
+ * 所以这里不自己实现表单，而是开一个真 WebView 加载 music.163.com，让用户走官方
+ * 网页登录；登录成功后网页自己会把 `MUSIC_U` 等 cookie 写进 WebView 的 CookieManager，
+ * 我们只把那份 cookie 读出来交给 [AppViewModel.onLoginSuccess] —— 之后与 App 原生
+ * 登录完全等价（用户 m46953）。
+ *
+ * 两个必须踩对的点：
+ *  1. 必须用**桌面 UA**。网页版那个「手机号登录/注册」入口只存在于桌面首页的登录
+ *     弹窗里，移动 UA 会被导到 m 站引导页，那个页面没有登录表单。
+ *  2. 登录弹窗默认不展开，得先点右上角「登录」，再点「选择其他登录模式」。
+ *     所以加载完自动点一次「登录」，并在顶部贴一条步骤提示。
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun WebLoginDialog(vm: AppViewModel, onClose: () -> Unit) {
+    val skin = LocalSkin.current
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf("正在打开网页…") }
+    var done by remember { mutableStateOf(false) }
+
+    // 每 1.2s 扫一次 WebView 的 cookie。轮询比监听某个 URL 稳：登录成功后网页
+    // 可能跳首页、也可能原地刷新，而 cookie 一定会到。
+    LaunchedEffect(Unit) {
+        while (!done) {
+            delay(1200)
+            val c = runCatching {
+                CookieManager.getInstance().getCookie("https://music.163.com")
+            }.getOrNull().orEmpty()
+            if (c.contains("MUSIC_U=")) {
+                done = true
+                status = "登录成功，正在校验…"
+                runCatching { CookieManager.getInstance().flush() }
+                vm.onLoginSuccess(c)
+                onClose()
+                break
+            }
+        }
+    }
+
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxSize().background(Color.White)) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFFF2F2F2))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("网页版登录", color = Color(0xFF222222), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.width(10.dp))
+                Text(status, color = Color(0xFF888888), fontSize = 11.5.sp, modifier = Modifier.weight(1f))
+                Text(
+                    "关闭",
+                    color = Color(0xFF666666),
+                    fontSize = 13.sp,
+                    modifier = Modifier.clickable { onClose() }.padding(6.dp),
+                )
+                Text(
+                    "我已完成",
+                    color = skin.accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clickable {
+                            val c = runCatching {
+                                CookieManager.getInstance().getCookie("https://music.163.com")
+                            }.getOrNull().orEmpty()
+                            if (c.contains("MUSIC_U=")) {
+                                done = true
+                                runCatching { CookieManager.getInstance().flush() }
+                                scope.launch {
+                                    vm.onLoginSuccess(c)
+                                    onClose()
+                                }
+                            } else {
+                                status = "还没检测到登录态，请先在网页里完成登录"
+                            }
+                        }
+                        .padding(6.dp),
+                )
+            }
+            Text(
+                "登录步骤：右上角「登录」→ 选择其他登录模式 → 勾选同意 → 手机号登录/注册。"
+                    + "收到 6 位验证码填进去即可，登录成功本窗口会自动关闭。",
+                color = Color(0xFF8A8A8A),
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFFFFF6E5))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            )
+            AndroidView(
+                factory = { c ->
+                    WebView(c).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.setSupportZoom(true)
+                        settings.builtInZoomControls = true
+                        settings.displayZoomControls = false
+                        // 桌面 UA —— 见上面 KDoc 第 1 点。
+                        settings.userAgentString = Http.UA
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                if (newProgress in 1..99) status = "网页加载中 $newProgress%"
+                            }
+                        }
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean = false
+
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                status = "请在网页里登录"
+                                if (url?.contains("music.163.com") != true) return
+                                // 自动把登录弹窗点开，省一次点击；再补一条步骤提示条。
+                                view?.postDelayed({
+                                    view.evaluateJavascript(
+                                        "(function(){try{" +
+                                            "if(!document.getElementById('nl-hint')){var d=document.createElement('div');" +
+                                            "d.id='nl-hint';d.style.cssText='position:fixed;left:0;right:0;top:0;" +
+                                            "z-index:2147483647;background:#c62f2f;color:#fff;font:13px/1.6 sans-serif;" +
+                                            "padding:8px 12px';d.textContent='登录步骤：右上角「登录」→ 选择其他登录模式 → " +
+                                            "勾选同意 → 手机号登录/注册';document.body.appendChild(d);}" +
+                                            "var el=document.getElementById('g-topbar-login');if(el)el.click();" +
+                                            "return true}catch(e){return false}})()",
+                                        null,
+                                    )
+                                }, 2000)
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: android.webkit.WebResourceError?,
+                            ) {
+                                if (request?.isForMainFrame != true) return
+                                status = "网页打不开：" + error?.description?.toString().orEmpty()
+                            }
+                        }
+                        loadUrl("https://music.163.com/")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth().weight(1f),
             )
         }
     }

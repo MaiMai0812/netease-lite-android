@@ -1104,9 +1104,16 @@ object Endpoints {
     /**
      * 二维码登录：拿 key 与二维码内容。
      *
-     * unikey **必须**从加密接口取，走明文 GET 拿到的 key 在轮询时一律回 800。
+     * unikey 从网页方言（weapi）取；但这台机器上网页方言连 unikey 都会被 -462
+     * 风控门拦掉，所以先走 App 方言，失败再回落。
      */
     suspend fun qrCreate(): Pair<String, String> {
+        val app = runCatching {
+            Client.postApp("/api/login/qrcode/unikey", JSONObject().put("type", 1), lenient = true)
+        }.getOrNull()
+        val appKey = app?.strOrEmpty("unikey") ?: ""
+        if (appKey.isNotEmpty()) return appKey to "https://music.163.com/login?codekey=$appKey"
+
         val j = Client.tryPost("/login/qrcode/unikey", JSONObject().put("type", 1))
         val key = j.optString("unikey")
         return key to "https://music.163.com/login?codekey=$key"
@@ -1115,9 +1122,15 @@ object Endpoints {
     /**
      * 轮询二维码状态。返回 code：
      *   800 过期 / 801 待扫描 / 802 待确认 / 803 成功（此时 Cookie 已进来）
+     *
+     * 803 的登录态**不走 Set-Cookie**，而是塞在响应体的 `cookie` 字段里
+     * （`MUSIC_U=...;;__csrf=...`），由 [Client.absorbCookieField] 收进 jar。
      */
     suspend fun qrPoll(key: String): Triple<Int, String, String> {
-        val j = Client.tryPost("/login/qrcode/client/login", JSONObject().put("key", key).put("type", 1))
+        val j = runCatching {
+            Client.postApp("/api/login/qrcode/client/login", JSONObject().put("key", key).put("type", 1), lenient = true)
+        }.getOrNull() ?: Client.tryPost("/login/qrcode/client/login", JSONObject().put("key", key).put("type", 1))
+        Client.absorbCookieField(j)
         val nickname = j.optJSONObject("profile")?.optString("nickname") ?: ""
         return Triple(j.optInt("code", 801), j.optString("message"), nickname)
     }
@@ -1165,14 +1178,24 @@ object Endpoints {
      */
     suspend fun loginPhone(phone: String, password: String, countrycode: String = "86"): LoginResult {
         ensureOsCookie()
-        return loginGated(
-            "/login/cellphone",
-            JSONObject()
-                .put("phone", normalizePhone(phone))
-                .put("password", md5Hex(password))
-                .put("countrycode", countrycode)
-                .put("rememberLogin", "true"),
-        )
+        val body = JSONObject()
+            .put("phone", normalizePhone(phone))
+            .put("password", md5Hex(password))
+            .put("countrycode", countrycode)
+            .put("rememberLogin", "true")
+
+        // 用户 m46693：密码正确也弹「网易云要求先完成安全验证」。实测（探针
+        // `netease-lite\_probe\probe-login-shapes.cjs`、`probe-login-app.cjs`）：
+        //   weapi  /login/cellphone    → -462（连不存在的号码也先撞门，是 IP 级）
+        //   appapi /api/login/cellphone → 501「账号或密码错误」
+        // 所以先走 App 方言；501/502/503 是凭据错误，直接当最终答案抛给界面，
+        // 别再用网页方言撞门把真实原因盖掉。
+        val app = loginApp(body)
+        if (app.ok) return app
+        if (isCredentialError(app.code)) return app
+
+        val web = loginGated("/login/cellphone", body)
+        return if (web.ok || web.verify != null) web else app.takeIf { it.code != -1 } ?: web
     }
 
     /**
@@ -1200,6 +1223,10 @@ object Endpoints {
             .put("countrycode", countrycode)
             .put("rememberLogin", "true")
 
+        // 同 loginPhone：先走 App 方言（不撞 -462），凭据错误直接返回。
+        val app = loginApp(base)
+        if (app.ok || isCredentialError(app.code)) return app
+
         val w = loginGated("/w/login/cellphone", JSONObject(base.toString()).put("type", "1").put("https", "true"))
         if (w.ok || w.verify != null) return w
 
@@ -1214,6 +1241,39 @@ object Endpoints {
                 .put("captcha", captcha),
         )
     }
+
+    /**
+     * App 方言登录（`interface.music.163.com/api/...` 明文 POST）。
+     *
+     * 它不走 -462 风控门：错密码回 501、错验证码回 503，都是正常业务码，
+     * 说明服务端真的在校验凭据。登录态可能以响应体 `cookie` 字段下发，
+     * 由 [Client.absorbCookieField] 收进 jar。
+     */
+    private suspend fun loginApp(body: JSONObject): LoginResult {
+        val attempts = listOf(
+            "/api/login/cellphone" to body,
+            "/api/w/login/cellphone" to JSONObject(body.toString()).put("type", "1").put("https", "true"),
+        )
+        var last = LoginResult(-1, "登录失败")
+        for ((path, data) in attempts) {
+            last = try {
+                val j = Client.postApp(path, data, lenient = true)
+                Client.absorbCookieField(j)
+                val code = j.optInt("code", if (CookieJar.isLoggedIn) 200 else 500)
+                LoginResult(code, j.optString("message").ifEmpty { j.optString("msg") })
+            } catch (e: TransportException) {
+                LoginResult(-1, e.message ?: "网络连接失败")
+            } catch (e: ApiException) {
+                LoginResult(e.code, e.message ?: "登录失败")
+            }
+            if (last.ok || CookieJar.isLoggedIn) return LoginResult(200, "登录成功")
+            if (isCredentialError(last.code)) return last
+        }
+        return last
+    }
+
+    /** 501 密码错 / 502 账号密码错 / 503 验证码错 —— 这些是最终答案，不必再撞风控门。 */
+    private fun isCredentialError(code: Int): Boolean = code == 501 || code == 502 || code == 503
 
     /**
      * 让请求看起来像 PC 网页端（和官方接口库一样在登录前把 `os` 设成 `pc`）。

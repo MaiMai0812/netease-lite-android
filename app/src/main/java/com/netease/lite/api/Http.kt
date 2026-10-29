@@ -71,6 +71,13 @@ object CookieJar {
         if (!map.containsKey(key)) map[key] = value
     }
 
+    /** 直接写入一条（App 方言在响应体 `cookie` 字段里下发登录态时用）。 */
+    @Synchronized
+    fun set(key: String, value: String) {
+        if (key.isBlank()) return
+        map[key] = value
+    }
+
     /** 供 App 方言自己拼 Cookie 头用。 */
     @Synchronized
     fun snapshot(): Map<String, String> = LinkedHashMap(map)

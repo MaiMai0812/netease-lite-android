@@ -158,7 +158,7 @@ object Client {
      *
      * 成功响应里通常没有 code 字段（直接返回业务对象），所以不会当成失败。
      */
-    suspend fun postApp(path: String, data: JSONObject = JSONObject()): JSONObject {
+    suspend fun postApp(path: String, data: JSONObject = JSONObject(), lenient: Boolean = false): JSONObject {
         val fields = linkedMapOf(
             "osver" to "Microsoft-Windows-10-Professional-build-19045-64bit",
             "deviceId" to "NeteaseLite",
@@ -192,9 +192,30 @@ object Client {
             .post(body.toRequestBody(FORM))
             .build()
         return try {
-            parse(send(req), path, lenient = false)
+            // lenient 让 501/503 这类「凭据错误」也能带着 code 返回，交给上层判，
+            // 而不是一律抛异常 —— 登录要按 501（密码错）/ 503（验证码错）区分提示。
+            val text = send(req)
+            val j = parse(text, path, lenient)
+            absorbCookieField(j)
+            j
         } catch (e: TransportException) {
             throw e
+        }
+    }
+
+    /**
+     * App 方言的部分接口不用 `Set-Cookie` 下发登录态，而是把
+     * `"MUSIC_U=...;;__csrf=..."` 直接塞在响应体的 `cookie` 字段里。
+     * 不吸收这一串，登录接口即使回 200，[CookieJar] 里也永远没有 `MUSIC_U`。
+     */
+    fun absorbCookieField(j: JSONObject?) {
+        val raw = j?.opt("cookie") ?: return
+        if (raw == JSONObject.NULL) return
+        val s = raw.toString()
+        if (s.isBlank() || s == "null") return
+        for (part in s.replace(";;", ";").split(';')) {
+            val i = part.indexOf('=')
+            if (i > 0) CookieJar.set(part.substring(0, i).trim(), part.substring(i + 1).trim())
         }
     }
 
