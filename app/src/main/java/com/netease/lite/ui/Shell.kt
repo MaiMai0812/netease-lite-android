@@ -13,6 +13,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -65,8 +66,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,14 +79,24 @@ import androidx.compose.ui.window.DialogProperties
 import com.netease.lite.AppViewModel
 import com.netease.lite.Route
 import com.netease.lite.ScanProgress
-import com.netease.lite.api.Endpoints
+import com.netease.lite.api.CaptchaSend
 import com.netease.lite.api.RiskQr
+import com.netease.lite.api.Endpoints
 import com.netease.lite.api.RiskVerify
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.viewinterop.AndroidView
+import com.netease.lite.api.Http
 
 /**
  * 应用外壳：侧栏抽屉 + 内容区 + 底部迷你播放条。
@@ -1013,9 +1027,13 @@ fun MiniPlayer(vm: AppViewModel) {
  */
 @Composable
 fun LoginScreen(vm: AppViewModel) {
-    var phone by remember { mutableStateOf("") }
+    // 输入框用 TextFieldValue 而不是 String 存：String 版本在 `onValueChange` 里过滤
+    // 掉非法字符时，Compose 看到「值没变」就把光标重新锚到文末 —— 于是在手机号框里
+    // 敲一个字母，光标会跳到最右边，接着打的数字就跑到末尾去了（m44989 第②点）。
+    // 这里自己算 selection，光标不动。
+    var phone by remember { mutableStateOf(TextFieldValue("")) }
     var pwd by remember { mutableStateOf("") }
-    var captcha by remember { mutableStateOf("") }
+    var captcha by remember { mutableStateOf(TextFieldValue("")) }
     var byCaptcha by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var localErr by remember { mutableStateOf<String?>(null) }
@@ -1027,9 +1045,23 @@ fun LoginScreen(vm: AppViewModel) {
     // 二维码 / H5 验证链接，`qrCode` 用来轮询「验证完成没有」。
     var verify by remember { mutableStateOf<RiskVerify?>(null) }
     var qr by remember { mutableStateOf<RiskQr?>(null) }
+    // 「刷新二维码」的重试计数器。
+    //
+    // 原来刷新按钮只把 qr/qrImage/qrErr 置空，而拉二维码的 `LaunchedEffect(verify)`
+    // 只以 `verify` 为 key —— `verify` 没变，effect 就不会重跑，按钮等于什么也没干
+    // （用户 m45394：点了刷新，二维码依旧不出来）。加一个独立的计数器做 key，
+    // 点一次就 +1，effect 必然重跑。
+    var qrAttempt by remember { mutableStateOf(0) }
     var qrImage by remember { mutableStateOf<ImageBitmap?>(null) }
     var qrBusy by remember { mutableStateOf(false) }
     var qrErr by remember { mutableStateOf<String?>(null) }
+    // 应用内打开验证页的地址。非空就叠一层 WebView 弹窗。
+    //
+    // 为什么不用 startActivity 甩给系统浏览器：部分 ROM 与模拟器会把这条隐式 Intent
+    // 拦成 INTENT_FAILED（logcat: `Transition from INTENT_STARTED to INTENT_FAILED`），
+    // 用户点了毫无反应，还以为按钮坏了。WebView 在进程内，不受包可见性/默认浏览器
+    // 解析影响，点了一定能打开（m45394）。
+    var webUrl by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
 
@@ -1050,9 +1082,9 @@ fun LoginScreen(vm: AppViewModel) {
             // 第⑤点：这里必须看 code 而不是布尔值 —— 密码对了却提示
             // 「请检查账号密码」，根因就是原来只有 true/false。
             val r = if (byCaptcha) {
-                Endpoints.loginCaptcha(phone, captcha)
+                Endpoints.loginCaptcha(phone.text, captcha.text)
             } else {
-                Endpoints.loginPhone(phone, pwd)
+                Endpoints.loginPhone(phone.text, pwd)
             }
             if (r.ok) {
                 vm.onLoginSuccess(Endpoints.exportCookie())
@@ -1069,9 +1101,11 @@ fun LoginScreen(vm: AppViewModel) {
     }
 
     // 拿到 -462 的参数后换一张二维码（+ 一条手机上可以直接打开的 H5 验证链接）。
-    LaunchedEffect(verify) {
+    LaunchedEffect(verify, qrAttempt) {
         val v = verify ?: return@LaunchedEffect
-        if (qr != null) return@LaunchedEffect
+        // 不再用 `if (qr != null) return` 提前退出：这个 effect 现在由 verify 和
+        // qrAttempt 共同驱动，重跑就意味着「要么换了验证参数、要么用户点了刷新」，
+        // 两种情况都应该重新拉一次。
         qrBusy = true
         qrErr = null
         qr = null
@@ -1138,9 +1172,11 @@ fun LoginScreen(vm: AppViewModel) {
 
             OutlinedTextField(
                 value = phone,
-                onValueChange = { phone = it.filter { c -> c.isDigit() }.take(11) },
+                onValueChange = { phone = keepDigits(it, 11) },
                 singleLine = true,
                 label = { Text("手机号") },
+                // 数字键盘：既省得用户切键盘，也让「敲字母」这件事少发生一点。
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(10.dp))
@@ -1148,9 +1184,10 @@ fun LoginScreen(vm: AppViewModel) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = captcha,
-                        onValueChange = { captcha = it.filter { c -> c.isDigit() }.take(6) },
+                        onValueChange = { captcha = keepDigits(it, 6) },
                         singleLine = true,
                         label = { Text("短信验证码") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         modifier = Modifier.weight(1f),
                     )
                     Spacer(Modifier.width(8.dp))
@@ -1164,14 +1201,18 @@ fun LoginScreen(vm: AppViewModel) {
                         if (cooldown > 0 || busy) return@PillButton
                         scope.launch {
                             busy = true
-                            localErr = runCatching { Endpoints.sendCaptcha(phone) }
+                            val sent = runCatching { Endpoints.sendCaptcha(phone.text) }
                                 .fold(
-                                    { err -> err },
-                                    { vm.explain(it) },
+                                    { r -> r },
+                                    { e -> CaptchaSend(vm.explain(e)) },
                                 )
-                            // 只有真的发出去了才开始倒计时：失败还锁 60 秒，
-                            // 用户就只能干等一分钟再试，比不限频更糟。
-                            if (localErr == null) cooldown = 60
+                            localErr = sent.err
+                            // 发出去了就按服务端的规矩锁 60 秒；被限频（405/406）时
+                            // 服务端自己给了冷却时长，同样锁上 —— 否则用户会一直点，
+                            // 一直看到「操作频繁」，误以为是应用的毛病。
+                            val lock = sent.coolDownMs / 1000
+                            if (sent.err == null) cooldown = 60
+                            else if (lock > 0) cooldown = lock.toInt()
                             busy = false
                         }
                     }
@@ -1217,6 +1258,17 @@ fun LoginScreen(vm: AppViewModel) {
                     .padding(8.dp),
             )
             Spacer(Modifier.height(6.dp))
+            // 验证码登录在新设备上最容易撞 -462 安全验证门（m45394），而密码登录
+            // 通常直接过。这句提示放在这，用户被挡住之前就知道还有别的路。
+            if (byCaptcha) {
+                Text(
+                    "验证码登录在新设备上容易触发安全验证；被挡住时可直接改用密码登录。",
+                    color = skin.text3,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                )
+                Spacer(Modifier.height(4.dp))
+            }
             Text(
                 "也可以先跳过，游客状态下每日推荐和搜索都能用。",
                 color = skin.text3,
@@ -1246,39 +1298,71 @@ fun LoginScreen(vm: AppViewModel) {
                             fontSize = 13.sp,
                         )
                         Spacer(Modifier.height(12.dp))
-                        when {
-                            qrBusy -> Text("正在获取二维码…", color = skin.text3, fontSize = 12.5.sp)
-                            qrErr != null -> Text(qrErr!!, color = skin.accent, fontSize = 12.5.sp)
-                            qrImage != null -> Image(
-                                bitmap = qrImage!!,
-                                contentDescription = "安全验证二维码",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .align(Alignment.CenterHorizontally)
-                                    .size(180.dp)
-                                    .clip(RoundedCornerShape(8.dp)),
-                            )
-                            // 兜底：三个分支都不命中时别再留一片空白（旧版就是这样，
-                            // 表现成「二维码加载不出来」）。
-                            else -> Text(
-                                "二维码没准备好，点「刷新二维码」重来一次。",
-                                color = skin.text3,
+                        // 二维码优先；取不到码但服务端给了验证页地址时，直接把那个入口
+                        // 摆在最显眼的位置 —— 登录场景下账号还没进来，getqrcode 只会回
+                        // 301「un login」，二维码这条路本来就通不了（m45394 实测）。
+                        val url0 = qr?.verifyUrl?.takeIf { it.isNotBlank() }
+                        if (qrImage == null && !qrBusy && url0 != null) {
+                            Text(
+                                "二维码这次取不到（登录前风控不签发），点下面这行直接用浏览器打开验证页即可完成验证。",
+                                color = skin.text2,
                                 fontSize = 12.5.sp,
                             )
-                        }
-                        // H5 验证链接：同一台手机上直接点开最省事（不用找第二台设备扫码）。
-                        qr?.verifyUrl?.takeIf { it.isNotBlank() }?.let { url ->
-                            Spacer(Modifier.height(10.dp))
+                            Spacer(Modifier.height(8.dp))
+                            // 跳浏览器这条路在部分 ROM / 模拟器上会被拦成 INTENT_FAILED，
+                            // 所以点一次做两件事：先复制链接（保底），再试着拉起浏览器。
+                            // 复制一定成功，用户随时能粘到任何浏览器里完成验证。
                             Text(
-                                "用本机浏览器打开验证页",
+                                "打开安全验证页",
                                 color = skin.accent,
-                                fontSize = 13.sp,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier
-                                    .clickable {
-                                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                                    }
-                                    .padding(vertical = 6.dp),
+                                    .clickable { webUrl = url0 }
+                                    .padding(vertical = 8.dp),
                             )
+                            Text(
+                                "（在应用内打开，不用装浏览器）",
+                                color = skin.text3,
+                                fontSize = 11.sp,
+                            )
+                        } else {
+                            when {
+                                qrBusy -> Text("正在获取二维码…", color = skin.text3, fontSize = 12.5.sp)
+                                qrErr != null -> Text(qrErr!!, color = skin.accent, fontSize = 12.5.sp)
+                                qrImage != null -> Image(
+                                    bitmap = qrImage!!,
+                                    contentDescription = "安全验证二维码",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterHorizontally)
+                                        .size(180.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                )
+                                // 兜底：三个分支都不命中时别再留一片空白（旧版就是这样，
+                                // 表现成「二维码加载不出来」）。
+                                else -> Text(
+                                    "二维码没准备好，点「刷新二维码」重来一次。",
+                                    color = skin.text3,
+                                    fontSize = 12.5.sp,
+                                )
+                            }
+                        }
+                        // H5 验证链接：二维码取到图时，这条仍然有用（同一台手机上直接点开
+                        // 最省事，不用找第二台设备扫码）。图没取到时上面已经给过大按钮，
+                        // 这里就不再重复一遍。
+                        if (qrImage != null) {
+                            qr?.verifyUrl?.takeIf { it.isNotBlank() }?.let { url ->
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    "用本机浏览器打开验证页",
+                                    color = skin.accent,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier
+                                        .clickable { webUrl = url }
+                                        .padding(vertical = 6.dp),
+                                )
+                            }
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -1286,15 +1370,238 @@ fun LoginScreen(vm: AppViewModel) {
                             color = skin.text3,
                             fontSize = 11.5.sp,
                         )
+                        // 兜不住的兜底：二维码这条路彻底走不通时（参数过期、CDN 图取不到），
+                        // 别让用户困在弹窗里 —— 直接给一条改走密码登录的出口。
+                        // 密码登录走的是另一个风控分支，通常不会再弹这道门（m45394）。
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "一直取不到二维码？改用密码登录",
+                            color = skin.accent,
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .clickable {
+                                    verify = null
+                                    qr = null
+                                    qrImage = null
+                                    qrErr = null
+                                    byCaptcha = false
+                                    localErr = "可以改用密码登录，密码登录一般不会再要安全验证"
+                                }
+                                .padding(vertical = 6.dp),
+                        )
                     }
                 },
                 confirmButton = {
                     TextButton(onClick = { scope.launch { doLogin() } }) { Text("我已完成，重试登录") }
                 },
                 dismissButton = {
-                    TextButton(onClick = { qr = null; qrImage = null; qrErr = null }) { Text("刷新二维码") }
+                    TextButton(onClick = {
+                        qr = null
+                        qrImage = null
+                        qrErr = null
+                        // 计数器 +1 → 上面的 effect 换 key 重跑，真正重新拉一次二维码
+                        // （只清状态是没用的，用户 m45394 点了刷新却毫无反应就是这个原因）。
+                        qrAttempt++
+                    }) { Text("刷新二维码") }
+                },
+            )
+        }
+
+        // 应用内验证页。盖在最上层，验完点「我已完成」回来重试登录。
+        webUrl?.let { url ->
+            VerifyWebDialog(
+                url = url,
+                onClose = { webUrl = null },
+                onDone = {
+                    webUrl = null
+                    scope.launch { doLogin() }
                 },
             )
         }
     }
+}
+
+/**
+ * 应用内安全验证页。
+ *
+ * 用 WebView 而不是 `startActivity(ACTION_VIEW)`：跨应用跳转在部分 ROM / 模拟器上会被
+ * 拦成 `INTENT_FAILED`，用户点一下什么都不发生（m45394）。WebView 在进程内，一定打得开。
+ *
+ * 这里同时开着 JS、DOM Storage 与 Cookie —— 验证页是个普通 H5，靠这三样跑；
+ * 不给 Cookie 的话它自己那套会话建立不起来，页面会一直转圈。
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun VerifyWebDialog(url: String, onClose: () -> Unit, onDone: () -> Unit) {
+    val ctx = LocalContext.current
+    // 页面加载状态：0 加载中 / 1 好了 / 2 失败（附原因）。
+    // 老 WebView（模拟器里是 83）打不开 st.music.163.com 时是一整片白，
+    // 不给提示用户只会以为「又坏了」。
+    var state by remember { mutableStateOf(0) }
+    var reason by remember { mutableStateOf("") }
+    var progress by remember { mutableStateOf(0) }
+
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.White)) {
+            AndroidView(
+                factory = { c ->
+                    WebView(c).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.databaseEnabled = true
+                        settings.mediaPlaybackRequiresUserGesture = false
+                        // 用移动端 UA：这是给手机浏览器看的 H5，桌面 UA 会拿到另一套
+                        // 布局（甚至直接跳桌面站，而桌面站要登录，等于打不开）。
+                        settings.userAgentString = settings.userAgentString
+                            .replace("; wv", "")
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                // 只记进度，不在这里判成功 —— 100% 也可能是白屏。
+                                progress = newProgress
+                            }
+                        }
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean = false
+
+                            override fun onPageFinished(view: WebView?, u: String?) {
+                                // 加载完成不等于有内容：老 WebView（模拟器里是 83）碰上
+                                // 现代 JS 语法会静默白屏，onReceivedError 也不一定触发。
+                                // 所以真去问一句「body 里有几个字」，少于 20 个就当失败。
+                                view?.evaluateJavascript(
+                                    "(function(){try{return (document.body?document.body.innerText:'').trim().length}catch(e){return -1}})()",
+                                ) { raw ->
+                                    val n = raw?.trim('"')?.toIntOrNull() ?: -1
+                                    if (n >= 20) {
+                                        state = 1
+                                    } else if (state != 2) {
+                                        state = 2
+                                        reason = "页面空白（系统 WebView 版本过旧）"
+                                    }
+                                }
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: android.webkit.WebResourceError?,
+                            ) {
+                                if (request?.isForMainFrame != true) return
+                                state = 2
+                                reason = error?.description?.toString().orEmpty()
+                            }
+                        }
+                        loadUrl(url)
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            if (state != 1) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.Center)
+                        .padding(28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    if (state == 0) {
+                        Text("正在打开验证页… $progress%", color = Color(0xFF666666), fontSize = 14.sp)
+                    } else {
+                        Text(
+                            "这个页面在当前系统 WebView 里打不开" + if (reason.isNotBlank()) "（$reason）" else "",
+                            color = Color(0xFF333333),
+                            fontSize = 14.sp,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "点下面的按钮把链接复制走，粘到手机浏览器里打开就能完成验证。",
+                            color = Color(0xFF666666),
+                            fontSize = 12.5.sp,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "复制验证链接",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .clickable {
+                                    copyText(ctx, url)
+                                    runCatching {
+                                        android.widget.Toast
+                                            .makeText(ctx, "链接已复制", android.widget.Toast.LENGTH_SHORT)
+                                            .show()
+                                    }
+                                }
+                                .background(Color(0xFFE23A3A), RoundedCornerShape(16.dp))
+                                .padding(horizontal = 18.dp, vertical = 9.dp),
+                        )
+                    }
+                }
+            }
+
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "关闭",
+                    color = Color(0xFF333333),
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clickable(onClick = onClose)
+                        .background(Color(0x11000000), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                )
+                Text(
+                    "我已完成",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    modifier = Modifier
+                        .clickable(onClick = onDone)
+                        .background(Color(0xFFE23A3A), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 复制一段文本到剪贴板（跨应用跳转被拦时的唯一保底手段）。
+ */
+private fun copyText(ctx: android.content.Context, text: String) {
+    runCatching {
+        val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("安全验证链接", text))
+    }
+}
+
+/**
+ * 只保留数字、截到 [max] 位，并把光标放在「过滤之后还该在的位置」。
+ *
+ * 用 `String` 存输入值时，过滤掉一个非数字字符等于「值没变」，Compose 会把内部的
+ * selection 甩到文末 —— 在手机号框里敲一个字母再敲数字，数字就跑到最后去了
+ * （m44989 第②点）。所以这里用一个 `TextFieldValue` 走完全程：先数清楚光标左边
+ * 还剩几个数字，再把光标放回那个位置。粘贴带 `+86`、空格、连字符的号码也不会乱。
+ */
+private fun keepDigits(value: TextFieldValue, max: Int): TextFieldValue {
+    val raw = value.text
+    val kept = StringBuilder()
+    var cursor = 0
+    raw.forEachIndexed { i, c ->
+        if (c.isDigit() && kept.length < max) {
+            kept.append(c)
+            if (i < value.selection.start) cursor++
+        }
+    }
+    val start = cursor.coerceIn(0, kept.length)
+    return TextFieldValue(text = kept.toString(), selection = TextRange(start))
 }

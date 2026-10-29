@@ -30,6 +30,36 @@ import org.json.JSONObject
 import java.net.URLEncoder
 
 /**
+ * 一次「获取验证码」的结果。
+ *
+ * [err] 为空表示短信已经发出去了；[coolDownMs] 大于 0 表示服务端说发得太密
+ * （405/406），界面应该把按钮锁上倒计时，而不是让用户接着点 —— 接着点只会
+ * 一直看到同一句「操作频繁」。
+ */
+data class CaptchaSend(val err: String?, val coolDownMs: Long = 0)
+
+/**
+ * 把用户敲进来的手机号收拾成 11 位大陆号码。
+ *
+ * 用户很自然地会带 `+86` / `0086` / 空格 / 连字符粘贴，而登录页输入框为了光标不乱
+ * 只留了数字（见 `Shell.kt` 的 `keepDigits`）—— 于是 `+86 13231907664` 到接口层
+ * 时变成 13 位 `8613231907664`，服务端直接回 code 400「手机号码不符合规范」。
+ * 这类号码不是「格式不对」，只是多了个国际区号，剥掉就行。
+ */
+internal fun normalizePhone(raw: String): String {
+    val digits = raw.filter { it.isDigit() }
+    return when {
+        digits.length == 15 && digits.startsWith("0086") -> digits.drop(4)
+        digits.length == 13 && digits.startsWith("86") -> digits.drop(2)
+        else -> digits
+    }
+}
+
+/** 11 位、以 1 开头 —— 只用来在发短信**之前**拦一次，省掉一次必然失败的网络往返。 */
+internal fun looksLikeMainlandPhone(national: String): Boolean =
+    national.length == 11 && national.startsWith("1")
+
+/**
  * 网易云接口一览（`netease-lite\electron\api\endpoints.js` 的 Kotlin 移植）。
  *
  * 只搬 Android 客户端用得到的那些：浏览、搜索、播放取流、歌词、评论、收藏、
@@ -1138,7 +1168,7 @@ object Endpoints {
         return loginGated(
             "/login/cellphone",
             JSONObject()
-                .put("phone", phone)
+                .put("phone", normalizePhone(phone))
                 .put("password", md5Hex(password))
                 .put("countrycode", countrycode)
                 .put("rememberLogin", "true"),
@@ -1161,8 +1191,11 @@ object Endpoints {
      */
     suspend fun loginCaptcha(phone: String, captcha: String, countrycode: String = "86"): LoginResult {
         ensureOsCookie()
+        // 三个口子都发同一个号码，所以在这里统一归一化一次，别让某个口子拿到
+        // 带 `+86` 前缀的 13 位串（那会回 400「手机号码不符合规范」）。
+        val national = normalizePhone(phone)
         val base = JSONObject()
-            .put("phone", phone)
+            .put("phone", national)
             .put("captcha", captcha)
             .put("countrycode", countrycode)
             .put("rememberLogin", "true")
@@ -1176,7 +1209,7 @@ object Endpoints {
         return loginGated(
             "/sms/captcha/verify",
             JSONObject()
-                .put("cellphone", phone)
+                .put("cellphone", national)
                 .put("ctcode", countrycode)
                 .put("captcha", captcha),
         )
@@ -1204,8 +1237,12 @@ object Endpoints {
         LoginResult(j.optInt("code", 500), j.optString("message"))
     } catch (e: ApiException) {
         val v = riskVerifyFrom(e.payload)
-        if (e.code == -462 && v != null) {
-            LoginResult(-462, e.message ?: "需要安全验证", v)
+        if (e.code == -462) {
+            // -462 就是风控门，即便这一包没带 verifyToken 也得让界面把话说清楚，
+            // 不能退化成一句「请确认是否本人账号」让用户无处下手（m45394）。
+            val hint = if (v != null) e.message ?: "需要安全验证" else
+                "网易云要求先做一次安全验证，这次没拿到验证参数，可以改用密码登录再试"
+            LoginResult(-462, hint, v)
         } else {
             LoginResult(e.code, e.message ?: "登录失败")
         }
@@ -1218,7 +1255,11 @@ object Endpoints {
         // 有的接口把参数包在 `data` 里，有的直接摊在顶层 —— 两个形状都认，
         // 否则界面只会显示一句「请确认是否本人账号」，换二维码那条路走不下去。
         val d = payload?.optJSONObject("data") ?: payload ?: return null
-        val token = d.optString("verifyToken")
+        // 这里必须用 strOrEmpty 而不是 optString：风控这一包在「没下发 token」时给的是
+        // JSON null，`optString` 会变成字面量 "null" —— 它非空，于是骗过下面这道检查，
+        // 后面拼出 `verifyToken=null` 的废地址（m45394 实测：服务端把它重定向到 http 下载页，
+        // 再被 usesCleartextTraffic="false" 拦成 ERR_CLEARTEXT_NOT_PERMITTED）。
+        val token = d.strOrEmpty("verifyToken")
         if (token.isEmpty()) return null
         val params = d.optJSONObject("params")
         return RiskVerify(
@@ -1228,7 +1269,23 @@ object Endpoints {
             blockText = d.optString("blockText"),
             eventId = params?.optString("event_id") ?: "",
             sign = params?.optString("sign") ?: "",
+            // `optString` 会把 JSON 里的 null 变成**字面量 "null"**，而不是空串。
+            // 直接把 "null" 当 URL 塞给 WebView，就是一片白屏（m45394 实测踩到）。
+            verifyUrl = d.strOrEmpty("url"),
         )
+    }
+
+    /**
+     * 取字符串，且把 `null` / `"null"` / 空白都当成空串。
+     *
+     * `JSONObject.optString(k)` 遇到 JSON null 会返回 "null" 这个四字母字符串，
+     * `isBlank()` 也拦不住它 —— 播放直链、验证页地址都吃过这个亏。
+     */
+    private fun JSONObject.strOrEmpty(key: String): String {
+        val v = opt(key) ?: return ""
+        if (v == JSONObject.NULL) return ""
+        val s = v.toString().trim()
+        return if (s == "null") "" else s
     }
 
     /**
@@ -1239,31 +1296,66 @@ object Endpoints {
      */
     suspend fun riskQr(v: RiskVerify): RiskQr {
         val params = JSONObject().put("event_id", v.eventId).put("sign", v.sign).toString()
-        val j = Client.tryPost(
-            "/frontrisk/verify/getqrcode",
-            JSONObject()
-                .put("verifyConfigId", v.verifyId)
-                .put("verifyType", v.verifyType)
-                .put("token", v.verifyToken)
-                .put("params", params)
-                .put("size", 150),
-            lenient = true,
-        )
-        val d = j.optJSONObject("data") ?: JSONObject()
-        val qrCode = d.optString("qrCode")
-        if (qrCode.isEmpty()) {
-            val msg = j.optString("message").ifEmpty { j.optString("msg") }.ifEmpty { "二维码获取失败" }
-            return RiskQr(ok = false, message = msg)
+        val body = JSONObject()
+            .put("verifyConfigId", v.verifyId)
+            .put("verifyType", v.verifyType)
+            .put("token", v.verifyToken)
+            .put("params", params)
+            .put("size", 150)
+
+        // 两条通道轮流试（m45394 的「刷新二维码没反应」修完界面后仍可能取不到图，
+        // 多一条通道就多一次机会）：
+        //   1. 网页方言 /weapi/frontrisk/verify/getqrcode —— 和桌面版一致；
+        //   2. App 方言 interface.music.163.com/api/frontrisk/verify/getqrcode。
+        // 探针实测两条通道都存在：参数不对时都回 {"code":"400","message":"param error"}，
+        // 说明通道本身没问题，失败只可能是参数过期（-462 那一包参数有时效）。
+        var lastMsg = ""
+        for (attempt in 0..1) {
+            val j = runCatching {
+                if (attempt == 0) Client.tryPost("/frontrisk/verify/getqrcode", body, lenient = true)
+                else Client.postApp("/api/frontrisk/verify/getqrcode", body)
+            }.getOrNull() ?: continue
+            val d = j.optJSONObject("data") ?: JSONObject()
+            val qrCode = d.optString("qrCode")
+            if (qrCode.isNotEmpty()) {
+                // 官方 H5 验证页：手机上直接打开即可完成验证（与扫码等价），
+                // 而用户此刻正站在这台手机上 —— 这比二维码更实用。
+                val url = "https://st.music.163.com/encrypt-pages" +
+                    "?qrCode=" + urlEncode(qrCode) +
+                    "&verifyToken=" + urlEncode(v.verifyToken) +
+                    "&verifyId=" + urlEncode(v.verifyId) +
+                    "&verifyType=" + urlEncode(v.verifyType) +
+                    "&params=" + urlEncode(params)
+                return RiskQr(ok = true, qrCode = qrCode, imageUrl = d.strOrEmpty("imageUrl"), verifyUrl = url)
+            }
+            val msg = j.optString("message").ifEmpty { j.optString("msg") }
+            if (msg.isNotEmpty()) lastMsg = msg
         }
-        // 官方 H5 验证页：手机上直接打开即可完成验证（与扫码等价），
-        // 而用户此刻正站在这台手机上 —— 这比二维码更实用。
-        val url = "https://st.music.163.com/encrypt-pages" +
-            "?qrCode=" + urlEncode(qrCode) +
-            "&verifyToken=" + urlEncode(v.verifyToken) +
-            "&verifyId=" + urlEncode(v.verifyId) +
-            "&verifyType=" + urlEncode(v.verifyType) +
-            "&params=" + urlEncode(params)
-        return RiskQr(ok = true, qrCode = qrCode, imageUrl = d.optString("imageUrl"), verifyUrl = url)
+        // 登录场景的死结：账号还没登进来，getqrcode 一律 301「un login」，换不出二维码。
+        // 所以退到「官方 H5 验证页」——它只认 verifyToken/verifyId/verifyType/params，
+        // 不需要登录态。桌面版（`electron/api/endpoints.js` 的 riskQr）就是这么拼的，
+        // 这里补上同一套：服务端给了 url 就用它的，没给就自己拼。
+        val h5 = v.verifyUrl.ifBlank {
+            if (v.verifyToken.isBlank()) {
+                ""
+            } else {
+                "https://st.music.163.com/encrypt-pages" +
+                    "?verifyToken=" + urlEncode(v.verifyToken) +
+                    "&verifyId=" + urlEncode(v.verifyId) +
+                    "&verifyType=" + urlEncode(v.verifyType) +
+                    "&params=" + urlEncode(params)
+            }
+        }
+        if (h5.isNotBlank()) {
+            // 服务端偶尔给 http:// 的验证页地址，而清单里 `usesCleartextTraffic="false"`
+            // 会把它拦成 `net::ERR_CLEARTEXT_NOT_PERMITTED`（白屏）。这里统一换 https
+            // —— 同一套 NOS 上传节点踩过完全一样的坑。
+            return RiskQr(ok = true, verifyUrl = h5.replaceFirst("^http://", "https://"))
+        }
+        return RiskQr(
+            ok = false,
+            message = if (lastMsg.isEmpty()) "二维码获取失败" else "$lastMsg（验证参数可能已过期，请重新点「登录」再试）",
+        )
     }
 
     /** 轮询扫码 / H5 验证结果。[RiskQrStatus.done] 为 true 就可以重试登录了。 */
@@ -1302,21 +1394,51 @@ object Endpoints {
     /**
      * 发短信验证码。返回 `null` 表示成功，否则是一句能直接显示的失败原因
      * —— 第④点的冷却要按真实结果决定「能不能再点」，所以不能只给布尔。
+     *
+     * 号码先归一化再校验：只输到 10 位、或者带着 `+86` 粘贴进来时，服务端都只回
+     * 一句 code 400，而被我们硬编码成了「手机号格式不对」—— 用户明明输对了却看到
+     * 这句话，就是 m44989 第①点。现在这两种情况在本机就拦下来，并说清差在哪。
      */
-    suspend fun sendCaptcha(phone: String, countrycode: String = "86"): String? {
+    suspend fun sendCaptcha(phone: String, countrycode: String = "86"): CaptchaSend {
+        val national = normalizePhone(phone)
+        if (!looksLikeMainlandPhone(national)) {
+            return CaptchaSend(
+                if (national.length < 11) {
+                    "手机号还差 ${11 - national.length} 位，补全 11 位再获取验证码"
+                } else {
+                    "手机号要填 11 位大陆号码，现在填了 ${national.length} 位数字"
+                },
+            )
+        }
         ensureOsCookie()
-        val j = Client.tryPost("/sms/captcha/sent", JSONObject().put("cellphone", phone).put("ctcode", countrycode))
+        val data = JSONObject().put("cellphone", national).put("ctcode", countrycode)
+        val j = Client.tryPost("/sms/captcha/sent", data)
         val code = j.optInt("code", 500)
-        if (code == 200) return null
+        if (code == 200) return CaptchaSend(null)
+        // 服务端自己的话最准（「手机号码不符合规范」「操作频繁，请稍候再试」），有就先用它。
+        val said = j.optString("message").trim()
+        // 405/406 是「这张网或这个号码刚发过」的限频。官方 App 走的是另一条明文通道
+        // （interface.music.163.com），限频桶跟网页那条不是同一个，所以再试一次 ——
+        // m45234 的现场就是手机流量下连续 406，换通道能拿到 200。
+        if (code == 405 || code == 406) {
+            val alt = runCatching { Client.postApp("/api/sms/captcha/sent", data) }.getOrNull()
+            val altCode = alt?.opt("code")?.toString()?.toIntOrNull()
+            if (alt != null && (altCode == 200 || altCode == null)) return CaptchaSend(null)
+        }
         return when (code) {
-            -1 -> "网络连接失败，请检查网络"
-            400 -> "手机号格式不对"
-            501 -> "该手机号尚未注册"
-            // 服务端自己也会限频（同一号码 60 秒一条），撞上了就把它的原话给用户，
-            // 比我们编一句「发送太频繁」更准。
-            else -> j.optString("message").ifBlank { "验证码发送失败（错误码 $code）" }
+            -1 -> CaptchaSend("网络连接失败，请检查网络")
+            400 -> CaptchaSend(said.ifBlank { "手机号码不符合规范" })
+            // 两条通道都被限：锁一分钟，并把「换密码登录」这个出口写清楚，
+            // 否则用户只会一直点、一直看到同一句话。
+            405, 406 -> CaptchaSend(
+                "${said.ifBlank { "发送太频繁，请稍候再试" }} · 60 秒后可再试，也可以改用密码登录",
+                coolDownMs = 60_000L,
+            )
+            501 -> CaptchaSend(said.ifBlank { "该手机号尚未注册" })
+            else -> CaptchaSend(said.ifBlank { "验证码发送失败（错误码 $code）" })
         }
     }
+
 }
 
 /**
@@ -1342,6 +1464,15 @@ data class RiskVerify(
     val blockText: String = "",
     val eventId: String = "",
     val sign: String = "",
+    /**
+     * 服务端随 `-462` 直接给出的验证页地址（`https://st.music.163.com/encrypt-pages?...`）。
+     *
+     * 这条**必须**留着：登录场景下账号还没登进来，`/frontrisk/verify/getqrcode` 一律回
+     * `{"code":"301","message":"un login"}`（实测），换不出二维码；但响应体里的 `url`
+     * 本身就是可用的验证入口，手机点开即可完成验证。少了它，登录这道门就彻底没路可走
+     * ——用户看到的就是「二维码一直刷新不出来」（m45394）。
+     */
+    val verifyUrl: String = "",
 )
 
 /** 一张安全验证二维码 / 一条等价的 H5 验证链接。 */
