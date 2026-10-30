@@ -79,6 +79,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.netease.lite.AppViewModel
 import com.netease.lite.Route
 import com.netease.lite.ScanProgress
+import com.netease.lite.api.CookieJar
 import com.netease.lite.api.RiskQr
 import com.netease.lite.api.Endpoints
 import com.netease.lite.api.RiskVerify
@@ -1044,6 +1045,9 @@ fun LoginScreen(vm: AppViewModel) {
     var webLoginOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var localErr by remember { mutableStateOf<String?>(null) }
+    // 非空时正在用「网页通道」给这个手机号发验证码（用户 m48311 第①点）：
+    // App 自己发码会被服务端按风控压到 4 位档，真浏览器发出来才是网页同款的 6 位。
+    var webSendPhone by remember { mutableStateOf<String?>(null) }
     // 第⑥点：-462 安全验证门。`verify` 非空就弹安全验证，`qr` 是换回来的
     // 二维码 / H5 验证链接，`qrCode` 用来轮询「验证完成没有」。
     var verify by remember { mutableStateOf<RiskVerify?>(null) }
@@ -1079,8 +1083,13 @@ fun LoginScreen(vm: AppViewModel) {
             } else {
                 Endpoints.loginPhone(phone.text, pwd)
             }
-            if (r.ok) {
+            // 用户 m48311 第②点：必须**手里真拿到票据**才算登录成功。
+            // 只看 `code == 200` 会踩到 `/sms/captcha/verify` 那种「码对但没发
+            // MUSIC_U」的响应 —— 界面提示登录成功，主页却还是未登录。
+            if (r.ok && CookieJar.isLoggedIn) {
                 vm.onLoginSuccess(Endpoints.exportCookie())
+            } else if (r.ok) {
+                localErr = "这次没拿到登录票据（服务端风控），请再点一次登录，或改用密码登录"
             } else if (r.verify != null) {
                 // 门开了：不再丢一句没处下手的错误，直接把验证流程摆出来。
                 verify = r.verify
@@ -1190,20 +1199,8 @@ fun LoginScreen(vm: AppViewModel) {
             Text("登录后同步你的歌单与收藏", color = skin.text3, fontSize = 12.5.sp)
             Spacer(Modifier.height(26.dp))
 
-            OutlinedTextField(
-                value = phone,
-                onValueChange = { phone = keepDigits(it, 11) },
-                singleLine = true,
-                // 手机号两个页签共用：原来两个页签各有一个手机号框，用户输入时还会
-                // 像点开新页面一样「闪」一下 —— 现在只有一个，切换模式不再动它。
-                label = { Text("手机号") },
-                // 数字键盘：既省得用户切键盘，也让「敲字母」这件事少发生一点。
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(10.dp))
-
-            // 用户 m47944：登录页只留「密码登录 / 验证码登录」两种方式。
+            // 用户 m48311 第③点：登录方式放到手机号上面一栏 —— 先选方式，再填号，
+            // 顺序跟用户心里的顺序一致（两个页签的手机号是同一个框，切方式不会清空）。
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -1234,11 +1231,33 @@ fun LoginScreen(vm: AppViewModel) {
             }
             Spacer(Modifier.height(10.dp))
 
+            OutlinedTextField(
+                value = phone,
+                onValueChange = { phone = keepDigits(it, 11) },
+                singleLine = true,
+                // 手机号两个页签共用：原来两个页签各有一个手机号框，用户输入时还会
+                // 像点开新页面一样「闪」一下 —— 现在只有一个，切换模式不再动它。
+                label = { Text("手机号") },
+                // 数字键盘：既省得用户切键盘，也让「敲字母」这件事少发生一点。
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(10.dp))
+
             if (byCaptcha) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // 用户 m48311 第③点：获取验证码按钮要和输入框对齐。
+                // OutlinedTextField 带 label 时实测比 56dp 略高，所以按钮不能只靠
+                // 固定高度硬撑 —— 让整行按垂直居中排，两边看起来就在一条线上。
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     OutlinedTextField(
                         value = captcha,
-                        onValueChange = { captcha = keepDigits(it, 6) },
+                        // 服务端按风控档位给 4 位或 6 位（m46444 实测过），所以别把长度
+                        // 卡死在 6 —— 收到几位就填几位，上限放到 8 位防极端情况。
+                        onValueChange = { captcha = keepDigits(it, 8) },
                         singleLine = true,
                         label = { Text("短信验证码") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
@@ -1250,7 +1269,21 @@ fun LoginScreen(vm: AppViewModel) {
                             .height(56.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (busy || cooldown > 0) skin.bg3 else skin.accent)
-                            .clickable(enabled = !busy && cooldown == 0) { scope.launch { sendCode() } },
+                            .clickable(enabled = !busy && cooldown == 0) {
+                                val p = phone.text.trim()
+                                if (p.isEmpty()) {
+                                    localErr = "请先填手机号"
+                                } else {
+                                    // 用户 m48311 第①点：发码走**真浏览器**那条通道。
+                                    // App 自己发（哪怕打的同一条 /weapi/sms/captcha/sent）
+                                    // 会被服务端按风控压成 4 位档；网页那套是 Chrome 的
+                                    // TLS 指纹 + 页面自己的 cookie 与 JS 环境，服务端给
+                                    // 的就是网页同款的 6 位。所以这里开一个隐藏 WebView，
+                                    // 在页面里用它自己的 API 层发码，失败再回落原生请求。
+                                    localErr = null
+                                    webSendPhone = p
+                                }
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -1310,6 +1343,34 @@ fun LoginScreen(vm: AppViewModel) {
         // cookie 收回来，登录态与原生登录完全等价。
         if (webLoginOpen) {
             WebLoginDialog(vm) { webLoginOpen = false }
+        }
+
+        // 用户 m48311 第①点：用网页通道发验证码。
+        // 走通了就 60 秒倒计时；走不通（页面没加载出来 / 没网）静默回落到原生请求，
+        // 不能让用户因为这条路坏了就发不出码。
+        webSendPhone?.let { p ->
+            WebCaptchaDialog(
+                phone = p,
+                onCancel = { webSendPhone = null },
+                onResult = { ok, msg ->
+                    webSendPhone = null
+                    when {
+                        ok -> {
+                            cooldown = 60
+                            vm.notify("验证码已通过网页通道发出，收到几位就填几位")
+                        }
+                        // 网页端明确回了业务错误（例如 406 操作频繁）：再走一遍原生请求
+                        // 也是同样的结果，直接把话说出来并上倒计时。
+                        msg.contains("频繁") || msg.contains("406") || msg.contains("405") -> {
+                            localErr = "操作频繁，请稍候再试（也可以改用密码登录）"
+                            cooldown = 60
+                        }
+                        // 网页通道自己没跑起来（超时 / 取消 / 页面没加载出 API 层）
+                        // 才回落到原生请求，至少不会因为这条路坏了就发不出码。
+                        else -> scope.launch { sendCode() }
+                    }
+                },
+            )
         }
 
         // 第⑥点：安全验证弹窗。
@@ -1466,6 +1527,153 @@ fun LoginScreen(vm: AppViewModel) {
                     scope.launch { doLogin() }
                 },
             )
+        }
+    }
+}
+
+/**
+ * 用**网页通道**发短信验证码（用户 m48311 第①点）。
+ *
+ * 为什么要绕这一圈：App 自己请求 `/weapi/sms/captcha/sent` 时，服务端按风控档位
+ * 只给 4 位码（m46444 实测：网页与 App 打的是同一条接口，位数由服务端按会话风险
+ * 判）。网页那边之所以是 6 位，靠的是**真浏览器的环境** —— Chrome 的 TLS 指纹、
+ * 页面自己那份 cookie（`_ntes_nnid` 等）以及页面内那套 JS 加密。
+ *
+ * 所以这里开一个看不见的 WebView 加载 music.163.com，然后在页面里调它自己的请求层
+ * `nej.j.bc4q('/api/sms/captcha/sent', …)`：页面会自己完成 `/api` → `/weapi` 改写、
+ * csrf 注入与 weapi 加密，和我们手写的那份同源，但网络指纹是浏览器的。
+ * 验证码照旧填在应用里的输入框。
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun WebCaptchaDialog(
+    phone: String,
+    onCancel: () -> Unit,
+    onResult: (Boolean, String) -> Unit,
+) {
+    val skin = LocalSkin.current
+    var status by remember { mutableStateOf("正在打开网页通道…") }
+    var wv by remember { mutableStateOf<WebView?>(null) }
+    var finished by remember { mutableStateOf(false) }
+    var jsOut by remember { mutableStateOf<String?>(null) }
+    var injected by remember { mutableStateOf(false) }
+
+    fun finish(ok: Boolean, msg: String) {
+        if (finished) return
+        finished = true
+        onResult(ok, msg)
+    }
+
+    fun unquote(raw: String?): String {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty() || s == "null") return ""
+        var t = s
+        if (t.length >= 2 && t.startsWith("\"") && t.endsWith("\"")) t = t.substring(1, t.length - 1)
+        return t.replace("\\\"", "\"").replace("\\\\", "\\").replace("\\n", "\n")
+    }
+
+    // 注入的 JS：先看页面有没有加载出 NEJ（没有就返回空，下一轮再试），
+    // 然后让页面自己发这一次请求，把结果写进 window.__nlDone 供我们轮询。
+    val injectJs = "(function(){if(window.__nlDone)return window.__nlDone;" +
+        "try{var N=window.NEJ;if(!N)return '';var j=N.P('nej.j');" +
+        "if(!j||typeof j.bc4q!=='function')return '';" +
+        "j.bc4q('/api/sms/captcha/sent',{method:'post',data:{cellphone:'$phone',ctcode:'86'}," +
+        // 回调拿到的可能是对象也可能是字符串（NEJ 各版本不一样），统一成字符串。
+        "onload:function(r){try{window.__nlDone='ok|'+(typeof r==='string'?r:JSON.stringify(r))}" +
+        "catch(e){window.__nlDone='ok|'+String(r)}}," +
+        "onerror:function(e){window.__nlDone='err|'+(e&&(e.message||e.code||e))}});" +
+        "window.__nlPending=1;return 'sent';}catch(e){window.__nlDone='err|'+(e&&e.message);return 'sent';}})()"
+
+    // 超时兜底：25 秒还没有结果就交给上层回落到原生请求，别让用户干等。
+    LaunchedEffect(Unit) {
+        delay(25000)
+        if (!finished) finish(false, "网页通道超时")
+    }
+
+    LaunchedEffect(wv, injected) {
+        val view = wv ?: return@LaunchedEffect
+        var waited = 0
+        while (!finished && waited < 26000) {
+            val script = if (!injected) injectJs else "(window.__nlDone||'')"
+            view.evaluateJavascript(script) { r -> jsOut = r }
+            delay(700)
+            waited += 700
+            val out = unquote(jsOut)
+            when {
+                out == "sent" -> {
+                    injected = true
+                    status = "已向网页端请求发码…"
+                }
+                out.startsWith("ok|") -> {
+                    // 回调可能回对象也可能回字符串，先把转义还原再找 code。
+                    val flat = out.removePrefix("ok|").replace("\\\"", "\"").replace("\\\\", "")
+                    val okCode = Regex("\"?code\"?\\s*:\\s*200").containsMatchIn(flat)
+                    if (okCode) finish(true, "ok") else finish(false, flat.take(120))
+                    return@LaunchedEffect
+                }
+                out.startsWith("err|") -> {
+                    finish(false, out.removePrefix("err|").take(120))
+                    return@LaunchedEffect
+                }
+                else -> status = "正在等网页端发码…"
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = { finish(false, "已取消") },
+        properties = DialogProperties(dismissOnClickOutside = false),
+    ) {
+        Column(
+            Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(skin.bg1)
+                .padding(18.dp),
+        ) {
+            Text("正在获取验证码", color = skin.text0, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(8.dp))
+            Text(status, color = skin.text2, fontSize = 12.5.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "这次让网页端自己发码，位数与网页版一致（通常是 6 位）。",
+                color = skin.text3,
+                fontSize = 11.5.sp,
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "取消",
+                color = skin.text2,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .align(Alignment.End)
+                    .clickable { finish(false, "已取消") }
+                    .padding(6.dp),
+            )
+            // 真正干活的地方：1dp 的 WebView，用户看不见。
+            Box(Modifier.size(1.dp)) {
+                AndroidView(
+                    factory = { c ->
+                        WebView(c).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            // 必须是桌面 UA：移动 UA 会被导到 m 站，那个页面没有首页
+                            // 那套 API 层，`nej.j.bc4q` 也就调不到（m46953 踩过）。
+                            settings.userAgentString = Http.UA
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    if (wv == null) wv = view
+                                }
+                            }
+                            loadUrl("https://music.163.com/")
+                        }
+                    },
+                    modifier = Modifier.size(1.dp),
+                )
+            }
         }
     }
 }

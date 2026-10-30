@@ -1451,24 +1451,40 @@ object Endpoints {
             .put("captcha", captcha)
             .put("rememberLogin", "true")
 
+        // 只有真的把票据（MUSIC_U）拿回来才算成功。用户 m48311 第②点报的
+        // 「登录后主页还是未登录」就是被下面那条 `/sms/captcha/verify` 骗的：
+        // 它只回答「这个码对不对」，码对了回 200，**但不发 MUSIC_U**。
         val app = loginApp(body)
-        if (app.ok) return app
+        if (app.ok && CookieJar.isLoggedIn) return app
         if (isCredentialError(app.code)) return app
 
+        var last: LoginResult = app
         val webAttempts = listOf(
             "/w/login/cellphone" to JSONObject(body.toString()).put("type", "1").put("https", "true"),
             "/login/cellphone" to body,
-            // 单独校验验证码那条：码对时它只回 200，登录态还得靠上面两条，所以放最后。
-            "/sms/captcha/verify" to JSONObject()
-                .put("cellphone", national).put("ctcode", countrycode).put("captcha", captcha),
         )
-        var web: LoginResult? = null
         for ((path, data) in webAttempts) {
             val r = loginGated(path, data)
-            if (r.ok || r.verify != null) return r
-            web = r
+            if (r.ok && CookieJar.isLoggedIn) return r
+            if (r.verify != null) return r
+            last = r
         }
-        return app.takeIf { it.code != -1 } ?: web ?: LoginResult(-1, "登录失败")
+
+        // 到这儿两条登录口都没给出会话。再单独校验一次验证码：码对就说明
+        // 「不是码的问题，是服务端这次没给票据」，把话说明白，别让界面以为登录成功了。
+        val checked = runCatching {
+            Client.tryPost(
+                "/sms/captcha/verify",
+                JSONObject().put("cellphone", national).put("ctcode", countrycode).put("captcha", captcha),
+            )
+        }.getOrNull()
+        if (checked != null && checked.optInt("code") == 200 && !CookieJar.isLoggedIn) {
+            return LoginResult(
+                0,
+                "验证码是对的，但这次没拿到登录票据（服务端风控），稍后重试一次，或改用密码登录",
+            )
+        }
+        return last
     }
 
     /**
