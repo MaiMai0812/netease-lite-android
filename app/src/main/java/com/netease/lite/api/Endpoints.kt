@@ -1138,6 +1138,16 @@ object Endpoints {
      * 所以这里把 code 与 message 原样带出来，由界面按真实原因说话。
      * code 约定：200 成功 / -1 网络或请求层失败（`__transport`）/ 其余为服务端码。
      */
+    /**
+     * 发短信验证码的结果。
+     *
+     * 用户 m47766 曾把这条路整个删掉（App 发码会被风控压到 4 位、甚至 406），
+     * 用户 m47944 又要求回到应用内 —— 所以现在打的是**网页端那条接口**
+     * （见 [sendCaptcha] 的说明），用同一个 `CaptchaSend` 表达成功与失败：
+     * [err] 为空即发送成功，[coolDownMs] 是服务端或本地约定的重发间隔。
+     */
+    data class CaptchaSend(val err: String?, val coolDownMs: Long = 0)
+
     data class LoginResult(val code: Int, val message: String, val verify: RiskVerify? = null) {
         val ok: Boolean get() = code == 200
 
@@ -1399,13 +1409,101 @@ object Endpoints {
     }
 
     /**
-     * 说明（用户 m47766）：`sendCaptcha` / `loginCaptcha` 这对接口已删掉。
+     * 发送短信验证码 —— 用户 m47944 要求回到应用内，但**打的是网页端那条接口**。
      *
-     * App 自己发码会被服务端按风控档位压到 4 位、甚至整条出口 IP 直接 406
-     * （实测 weapi 与 App 明文共用同一个限频桶），留着只会让用户白撞墙；
-     * 需要验证码的场景改走内嵌网页登录（见 `ui/Shell.kt` 的 `WebLoginDialog`），
-     * 由真浏览器完成登录后把 Cookie 收回来，与原生登录完全等价。
+     * 网页登录弹窗点「获取验证码」走的就是 `/api/sms/captcha/sent`（首页
+     * `var GEnc = true`，`bc4q.redefine` 会把它改写成 `/weapi/sms/captcha/sent`
+     * 并做 weapi 加密），参数也只有 `{ cellphone, ctcode }` —— 和我们这里完全一样。
+     * 所以「位数不一样」不是接口差异，而是服务端把请求当成什么会话：这里先把
+     * 网页那套指纹补齐（访客 cookie + `os=pc`），用户在界面上只看到普通的一次发码。
      */
+    suspend fun sendCaptcha(phone: String, countrycode: String = "86"): CaptchaSend {
+        ensureOsCookie()
+        ensureVisitor()
+        val j = try {
+            Client.tryPost(
+                "/sms/captcha/sent",
+                JSONObject().put("cellphone", normalizePhone(phone)).put("ctcode", countrycode),
+            )
+        } catch (e: Exception) {
+            return CaptchaSend(e.message?.takeIf { it.isNotBlank() } ?: "网络连接失败")
+        }
+        val code = j.optInt("code", 500)
+        if (code == 200 && j.opt("data") != false) return CaptchaSend(null, 60000)
+        val msg = j.optString("message").ifEmpty { j.optString("msg") }
+            .ifEmpty { if (code == 406) "操作频繁，请稍候再试" else "发送失败" }
+        return CaptchaSend(msg, if (code == 405 || code == 406) 60000 else 0)
+    }
+
+    /**
+     * 手机号 + 验证码登录（用户 m47944 恢复；发码见 [sendCaptcha]）。
+     *
+     * 和密码登录同理：先走 App 方言（不撞网页方言那条 IP 级 `-462` 门，而且真的
+     * 在验码 —— 错码回 `503 验证码错误`）；网页方言三路口子只做兜底。
+     */
+    suspend fun loginCaptcha(phone: String, captcha: String, countrycode: String = "86"): LoginResult {
+        ensureOsCookie()
+        ensureVisitor()
+        val national = normalizePhone(phone)
+        val body = JSONObject()
+            .put("phone", national)
+            .put("countrycode", countrycode)
+            .put("captcha", captcha)
+            .put("rememberLogin", "true")
+
+        val app = loginApp(body)
+        if (app.ok) return app
+        if (isCredentialError(app.code)) return app
+
+        val webAttempts = listOf(
+            "/w/login/cellphone" to JSONObject(body.toString()).put("type", "1").put("https", "true"),
+            "/login/cellphone" to body,
+            // 单独校验验证码那条：码对时它只回 200，登录态还得靠上面两条，所以放最后。
+            "/sms/captcha/verify" to JSONObject()
+                .put("cellphone", national).put("ctcode", countrycode).put("captcha", captcha),
+        )
+        var web: LoginResult? = null
+        for ((path, data) in webAttempts) {
+            val r = loginGated(path, data)
+            if (r.ok || r.verify != null) return r
+            web = r
+        }
+        return app.takeIf { it.code != -1 } ?: web ?: LoginResult(-1, "登录失败")
+    }
+
+    /**
+     * 补一对访客指纹 cookie：`_ntes_nnid` 与 `_ntes_nuid`（用户 m47944）。
+     *
+     * 网页上这两个 cookie **完全是客户端生成的**（首页首访、带 jar 二次访都没有
+     * 任何 `Set-Cookie`），算法在 `core.js` 的 `fetch_visitor_hash()`：
+     * 先 `str_to_ent()`（码点 > 255 写成 `&#十进制;`）再取 md5 十六进制，
+     * 写回时 `_ntes_nnid = hash,时间戳`、`_ntes_nuid = hash`。
+     * 已有就留着 —— 每次重算等于每次都是新访客。
+     */
+    private fun ensureVisitor() {
+        if (CookieJar.get("_ntes_nnid") != null && CookieJar.get("_ntes_nuid") != null) return
+        val now = System.currentTimeMillis()
+        val seed = buildString {
+            append(now).append(Math.random())
+            append("https://music.163.com/")
+            append("")
+            append(1080).append(2280)
+            append(System.getProperty("http.agent") ?: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+            append(CookieJar.getCookieString())
+            append("1080:1974")
+        }
+        val hash = md5Hex(strToEnt(seed).toByteArray(Charsets.UTF_8))
+        CookieJar.set("_ntes_nnid", "$hash,$now")
+        CookieJar.set("_ntes_nuid", hash)
+    }
+
+    /** 复刻网页 `str_to_ent()`：码点 > 255 的字符写成 `&#十进制;`。 */
+    private fun strToEnt(s: String): String = buildString {
+        for (ch in s) {
+            val c = ch.code
+            if (c > 255) append("&#").append(c).append(';') else append(ch)
+        }
+    }
 
 }
 

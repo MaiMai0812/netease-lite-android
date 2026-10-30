@@ -1032,7 +1032,15 @@ fun LoginScreen(vm: AppViewModel) {
     // 这里自己算 selection，光标不动。
     var phone by remember { mutableStateOf(TextFieldValue("")) }
     var pwd by remember { mutableStateOf("") }
-    // 网页版登录弹窗（用户 m46953）。
+    // 用户 m47944：登录页只保留「密码登录 / 验证码登录」两个页签，发码就在应用内完成
+    // —— 但请求打的是**网页端那条接口**（`/weapi/sms/captcha/sent`，和网页首页
+    // `bc4q.redefine` 改写后的目标完全同一条），并补齐网页那套访客指纹 cookie。
+    // 默认落在验证码登录上 —— 和桌面端登录弹窗一样。
+    var byCaptcha by remember { mutableStateOf(true) }
+    var captcha by remember { mutableStateOf(TextFieldValue("")) }
+    var cooldown by remember { mutableStateOf(0) }
+    // 网页版登录弹窗：不再是登录页的主力入口（用户 m47944 只留密码 + 验证码两条路），
+    // 但作为「两条路都被风控挡住」时的兜底留在安全验证弹窗里（见下面的「改用网页版登录」）。
     var webLoginOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var localErr by remember { mutableStateOf<String?>(null) }
@@ -1066,9 +1074,11 @@ fun LoginScreen(vm: AppViewModel) {
         busy = true
         localErr = null
         try {
-            // 第⑤点：这里必须看 code 而不是布尔值 —— 密码对了却提示
-            // 「请检查账号密码」，根因就是原来只有 true/false。
-            val r = Endpoints.loginPhone(phone.text, pwd)
+            val r = if (byCaptcha) {
+                Endpoints.loginCaptcha(phone.text, captcha.text)
+            } else {
+                Endpoints.loginPhone(phone.text, pwd)
+            }
             if (r.ok) {
                 vm.onLoginSuccess(Endpoints.exportCookie())
             } else if (r.verify != null) {
@@ -1081,6 +1091,33 @@ fun LoginScreen(vm: AppViewModel) {
             localErr = vm.explain(e)
         }
         busy = false
+    }
+
+    // 发短信验证码。和网页登录弹窗里点「获取验证码」打的是同一条接口，只是这里
+    // 顺手把网页那套指纹（访客 cookie + os=pc）补上 —— 应用内点一次就是普通的一次发码。
+    val sendCode: suspend () -> Unit = {
+        busy = true
+        localErr = null
+        try {
+            val r = Endpoints.sendCaptcha(phone.text)
+            if (r.err == null) {
+                cooldown = 60
+                vm.notify("验证码已发送")
+            } else {
+                localErr = r.err
+                if (r.coolDownMs > 0) cooldown = (r.coolDownMs / 1000).toInt()
+            }
+        } catch (e: Exception) {
+            localErr = vm.explain(e)
+        }
+        busy = false
+    }
+
+    // 重发倒计时。
+    LaunchedEffect(cooldown) {
+        if (cooldown <= 0) return@LaunchedEffect
+        kotlinx.coroutines.delay(1000)
+        cooldown -= 1
     }
 
     // 拿到 -462 的参数后换一张二维码（+ 一条手机上可以直接打开的 H5 验证链接）。
@@ -1157,23 +1194,82 @@ fun LoginScreen(vm: AppViewModel) {
                 value = phone,
                 onValueChange = { phone = keepDigits(it, 11) },
                 singleLine = true,
+                // 手机号两个页签共用：原来两个页签各有一个手机号框，用户输入时还会
+                // 像点开新页面一样「闪」一下 —— 现在只有一个，切换模式不再动它。
                 label = { Text("手机号") },
                 // 数字键盘：既省得用户切键盘，也让「敲字母」这件事少发生一点。
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(10.dp))
-            // 用户 m47766：取消原来的「短信验证码登录」。App 自己发码会被风控压到
-            // 4 位档、甚至直接 406（IP 级限频），这条路留着只会让用户白撞墙；
-            // 需要 6 位验证码的场景改走下面的「用网页版登录」。
-            OutlinedTextField(
-                value = pwd,
-                onValueChange = { pwd = it },
-                singleLine = true,
-                label = { Text("密码") },
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth(),
-            )
+
+            // 用户 m47944：登录页只留「密码登录 / 验证码登录」两种方式。
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(skin.bg1)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                listOf(true to "验证码登录", false to "密码登录").forEach { (isCaptcha, label) ->
+                    val on = byCaptcha == isCaptcha
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (on) skin.bg3 else Color.Transparent)
+                            .clickable(enabled = !busy) { byCaptcha = isCaptcha },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            color = if (on) skin.text0 else skin.text2,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (on) FontWeight.Medium else FontWeight.Normal,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+
+            if (byCaptcha) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = captcha,
+                        onValueChange = { captcha = keepDigits(it, 6) },
+                        singleLine = true,
+                        label = { Text("短信验证码") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        Modifier
+                            .width(96.dp)
+                            .height(56.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (busy || cooldown > 0) skin.bg3 else skin.accent)
+                            .clickable(enabled = !busy && cooldown == 0) { scope.launch { sendCode() } },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            if (cooldown > 0) "${cooldown}s 后重发" else "获取验证码",
+                            color = if (busy || cooldown > 0) skin.text3 else skin.onAccent,
+                            fontSize = 12.5.sp,
+                        )
+                    }
+                }
+            } else {
+                OutlinedTextField(
+                    value = pwd,
+                    onValueChange = { pwd = it },
+                    singleLine = true,
+                    label = { Text("密码") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
 
             localErr?.let {
                 Spacer(Modifier.height(8.dp))
@@ -1196,24 +1292,8 @@ fun LoginScreen(vm: AppViewModel) {
             }
 
             Spacer(Modifier.height(14.dp))
-            // 用户 m47766：网页版登录不再藏在第二种入口里，它就是「拿短信验证码」
-            // 这条路的唯一出口 —— 做成和主按钮同级的实体按钮，一眼能看到。
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(skin.bg3)
-                    .clickable(enabled = !busy) { webLoginOpen = true },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    "用网页版登录（在网页里收 6 位验证码）",
-                    color = skin.accent,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
+            // 用户 m47944：登录页只留「密码登录 / 验证码登录」两条路，所以这里不再放
+            // 网页版登录入口 —— 发码本身就打网页端那条接口（见 Endpoints.sendCaptcha）。
             Spacer(Modifier.height(2.dp))
             Text(
                 "也可以先跳过，游客状态下每日推荐和搜索都能用。",
@@ -1225,9 +1305,9 @@ fun LoginScreen(vm: AppViewModel) {
             )
         }
 
-        // 用户 m46953：网页版登录。App 自己发码容易被风控压到 4 位档甚至 406，
-        // 而网页那套环境被判低风险、能正常拿到 6 位码 —— 索性在应用里开个真浏览器
-        // 让用户走官方网页登录，成功后把 cookie 收回来，登录态与原生登录完全等价。
+        // 网页版登录（用户 m46953，m47944 降级为兜底）：只有密码 / 验证码两条路都被
+        // 风控挡住时才会从这里进 —— 在应用内开个真浏览器走官方网页登录，成功后把
+        // cookie 收回来，登录态与原生登录完全等价。
         if (webLoginOpen) {
             WebLoginDialog(vm) { webLoginOpen = false }
         }
@@ -1337,7 +1417,24 @@ fun LoginScreen(vm: AppViewModel) {
                                     qr = null
                                     qrImage = null
                                     qrErr = null
+                                    byCaptcha = false
                                     localErr = "可以改用密码登录，密码登录一般不会再要安全验证"
+                                }
+                                .padding(vertical = 6.dp),
+                        )
+                        // 密码也被同一道风控挡住时的最后一条路：在应用内开真浏览器走官方
+                        // 网页登录，登录态等价（m46953 的通道，m47944 收在这里当兜底）。
+                        Text(
+                            "或者直接用网页版登录",
+                            color = skin.text3,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier
+                                .clickable {
+                                    verify = null
+                                    qr = null
+                                    qrImage = null
+                                    qrErr = null
+                                    webLoginOpen = true
                                 }
                                 .padding(vertical = 6.dp),
                         )
