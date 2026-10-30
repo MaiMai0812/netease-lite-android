@@ -30,15 +30,6 @@ import org.json.JSONObject
 import java.net.URLEncoder
 
 /**
- * 一次「获取验证码」的结果。
- *
- * [err] 为空表示短信已经发出去了；[coolDownMs] 大于 0 表示服务端说发得太密
- * （405/406），界面应该把按钮锁上倒计时，而不是让用户接着点 —— 接着点只会
- * 一直看到同一句「操作频繁」。
- */
-data class CaptchaSend(val err: String?, val coolDownMs: Long = 0)
-
-/**
  * 把用户敲进来的手机号收拾成 11 位大陆号码。
  *
  * 用户很自然地会带 `+86` / `0086` / 空格 / 连字符粘贴，而登录页输入框为了光标不乱
@@ -1199,50 +1190,6 @@ object Endpoints {
     }
 
     /**
-     * 手机号 + 验证码登录（先 [sendCaptcha]）。
-     *
-     * 验证码是**服务端**按账号/环境下发的，客户端指定不了位数。能控制的是把码提到哪个
-     * 接口，历史上有三个口子，依次都试：
-     *
-     * 1. `/w/login/cellphone`：网易网页端登录页用的口子（官方接口库
-     *    `login_cellphone.js` 就是它，参数 `type=1` + `https=true` + 手机号/验证码）。
-     * 2. `/login/cellphone` 带 `captcha`：老口子。
-     * 3. `/sms/captcha/verify`：验证码校验接口，校验通过时响应里也带登录态。
-     *
-     * 谁成功用谁；都失败时返回**最后一条**的真实错误（例如「验证码错误」）。撞上
-     * `-462`（账号级风控，换接口没用）立刻返回，让界面弹安全验证二维码。
-     */
-    suspend fun loginCaptcha(phone: String, captcha: String, countrycode: String = "86"): LoginResult {
-        ensureOsCookie()
-        // 三个口子都发同一个号码，所以在这里统一归一化一次，别让某个口子拿到
-        // 带 `+86` 前缀的 13 位串（那会回 400「手机号码不符合规范」）。
-        val national = normalizePhone(phone)
-        val base = JSONObject()
-            .put("phone", national)
-            .put("captcha", captcha)
-            .put("countrycode", countrycode)
-            .put("rememberLogin", "true")
-
-        // 同 loginPhone：先走 App 方言（不撞 -462），凭据错误直接返回。
-        val app = loginApp(base)
-        if (app.ok || isCredentialError(app.code)) return app
-
-        val w = loginGated("/w/login/cellphone", JSONObject(base.toString()).put("type", "1").put("https", "true"))
-        if (w.ok || w.verify != null) return w
-
-        val plain = loginGated("/login/cellphone", JSONObject(base.toString()))
-        if (plain.ok || plain.verify != null) return plain
-
-        return loginGated(
-            "/sms/captcha/verify",
-            JSONObject()
-                .put("cellphone", national)
-                .put("ctcode", countrycode)
-                .put("captcha", captcha),
-        )
-    }
-
-    /**
      * App 方言登录（`interface.music.163.com/api/...` 明文 POST）。
      *
      * 它不走 -462 风控门：错密码回 501、错验证码回 503，都是正常业务码，
@@ -1452,52 +1399,13 @@ object Endpoints {
     }
 
     /**
-     * 发短信验证码。返回 `null` 表示成功，否则是一句能直接显示的失败原因
-     * —— 第④点的冷却要按真实结果决定「能不能再点」，所以不能只给布尔。
+     * 说明（用户 m47766）：`sendCaptcha` / `loginCaptcha` 这对接口已删掉。
      *
-     * 号码先归一化再校验：只输到 10 位、或者带着 `+86` 粘贴进来时，服务端都只回
-     * 一句 code 400，而被我们硬编码成了「手机号格式不对」—— 用户明明输对了却看到
-     * 这句话，就是 m44989 第①点。现在这两种情况在本机就拦下来，并说清差在哪。
+     * App 自己发码会被服务端按风控档位压到 4 位、甚至整条出口 IP 直接 406
+     * （实测 weapi 与 App 明文共用同一个限频桶），留着只会让用户白撞墙；
+     * 需要验证码的场景改走内嵌网页登录（见 `ui/Shell.kt` 的 `WebLoginDialog`），
+     * 由真浏览器完成登录后把 Cookie 收回来，与原生登录完全等价。
      */
-    suspend fun sendCaptcha(phone: String, countrycode: String = "86"): CaptchaSend {
-        val national = normalizePhone(phone)
-        if (!looksLikeMainlandPhone(national)) {
-            return CaptchaSend(
-                if (national.length < 11) {
-                    "手机号还差 ${11 - national.length} 位，补全 11 位再获取验证码"
-                } else {
-                    "手机号要填 11 位大陆号码，现在填了 ${national.length} 位数字"
-                },
-            )
-        }
-        ensureOsCookie()
-        val data = JSONObject().put("cellphone", national).put("ctcode", countrycode)
-        val j = Client.tryPost("/sms/captcha/sent", data)
-        val code = j.optInt("code", 500)
-        if (code == 200) return CaptchaSend(null)
-        // 服务端自己的话最准（「手机号码不符合规范」「操作频繁，请稍候再试」），有就先用它。
-        val said = j.optString("message").trim()
-        // 405/406 是「这张网或这个号码刚发过」的限频。官方 App 走的是另一条明文通道
-        // （interface.music.163.com），限频桶跟网页那条不是同一个，所以再试一次 ——
-        // m45234 的现场就是手机流量下连续 406，换通道能拿到 200。
-        if (code == 405 || code == 406) {
-            val alt = runCatching { Client.postApp("/api/sms/captcha/sent", data) }.getOrNull()
-            val altCode = alt?.opt("code")?.toString()?.toIntOrNull()
-            if (alt != null && (altCode == 200 || altCode == null)) return CaptchaSend(null)
-        }
-        return when (code) {
-            -1 -> CaptchaSend("网络连接失败，请检查网络")
-            400 -> CaptchaSend(said.ifBlank { "手机号码不符合规范" })
-            // 两条通道都被限：锁一分钟，并把「换密码登录」这个出口写清楚，
-            // 否则用户只会一直点、一直看到同一句话。
-            405, 406 -> CaptchaSend(
-                "${said.ifBlank { "发送太频繁，请稍候再试" }} · 60 秒后可再试，也可以改用密码登录",
-                coolDownMs = 60_000L,
-            )
-            501 -> CaptchaSend(said.ifBlank { "该手机号尚未注册" })
-            else -> CaptchaSend(said.ifBlank { "验证码发送失败（错误码 $code）" })
-        }
-    }
 
 }
 

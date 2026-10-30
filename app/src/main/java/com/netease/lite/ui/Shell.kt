@@ -79,7 +79,6 @@ import androidx.compose.ui.window.DialogProperties
 import com.netease.lite.AppViewModel
 import com.netease.lite.Route
 import com.netease.lite.ScanProgress
-import com.netease.lite.api.CaptchaSend
 import com.netease.lite.api.RiskQr
 import com.netease.lite.api.Endpoints
 import com.netease.lite.api.RiskVerify
@@ -1033,16 +1032,10 @@ fun LoginScreen(vm: AppViewModel) {
     // 这里自己算 selection，光标不动。
     var phone by remember { mutableStateOf(TextFieldValue("")) }
     var pwd by remember { mutableStateOf("") }
-    var captcha by remember { mutableStateOf(TextFieldValue("")) }
-    var byCaptcha by remember { mutableStateOf(false) }
     // 网页版登录弹窗（用户 m46953）。
     var webLoginOpen by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var localErr by remember { mutableStateOf<String?>(null) }
-    // 第④点：验证码冷却。0 表示可以点，>0 表示还要等多少秒。
-    // 放在 `remember` 里而不是 Prefs：这是「这一次打开登录页」的节奏问题，
-    // 关掉应用再回来本来就该能重发（服务端还有一层 60 秒限频兜底）。
-    var cooldown by remember { mutableStateOf(0) }
     // 第⑥点：-462 安全验证门。`verify` 非空就弹安全验证，`qr` 是换回来的
     // 二维码 / H5 验证链接，`qrCode` 用来轮询「验证完成没有」。
     var verify by remember { mutableStateOf<RiskVerify?>(null) }
@@ -1067,14 +1060,6 @@ fun LoginScreen(vm: AppViewModel) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
 
-    // 倒计时：只有 cooldown > 0 时才挂这个 effect，归零后自然停。
-    LaunchedEffect(cooldown) {
-        if (cooldown > 0) {
-            delay(1000)
-            cooldown -= 1
-        }
-    }
-
     // 一次登录尝试。抽成函数是因为**安全验证完成后要自动重试同一次登录** —— 
     // 验证只解开了服务端那道门，登录本身还得再发一次。
     val doLogin: suspend () -> Unit = {
@@ -1083,11 +1068,7 @@ fun LoginScreen(vm: AppViewModel) {
         try {
             // 第⑤点：这里必须看 code 而不是布尔值 —— 密码对了却提示
             // 「请检查账号密码」，根因就是原来只有 true/false。
-            val r = if (byCaptcha) {
-                Endpoints.loginCaptcha(phone.text, captcha.text)
-            } else {
-                Endpoints.loginPhone(phone.text, pwd)
-            }
+            val r = Endpoints.loginPhone(phone.text, pwd)
             if (r.ok) {
                 vm.onLoginSuccess(Endpoints.exportCookie())
             } else if (r.verify != null) {
@@ -1182,53 +1163,17 @@ fun LoginScreen(vm: AppViewModel) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(10.dp))
-            if (byCaptcha) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = captcha,
-                        onValueChange = { captcha = keepDigits(it, 6) },
-                        singleLine = true,
-                        label = { Text("短信验证码") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    // 第④点：冷却。发送成功后锁 60 秒，按钮上直接显示剩余秒数 ——
-                    // 服务端同一号码 60 秒才放一条，没有冷却时用户连点几次只会
-                    // 拿到「发送太频繁」，还以为是应用坏了。
-                    PillButton(
-                        text = if (cooldown > 0) "${cooldown}s" else "获取",
-                        primary = cooldown == 0,
-                    ) {
-                        if (cooldown > 0 || busy) return@PillButton
-                        scope.launch {
-                            busy = true
-                            val sent = runCatching { Endpoints.sendCaptcha(phone.text) }
-                                .fold(
-                                    { r -> r },
-                                    { e -> CaptchaSend(vm.explain(e)) },
-                                )
-                            localErr = sent.err
-                            // 发出去了就按服务端的规矩锁 60 秒；被限频（405/406）时
-                            // 服务端自己给了冷却时长，同样锁上 —— 否则用户会一直点，
-                            // 一直看到「操作频繁」，误以为是应用的毛病。
-                            val lock = sent.coolDownMs / 1000
-                            if (sent.err == null) cooldown = 60
-                            else if (lock > 0) cooldown = lock.toInt()
-                            busy = false
-                        }
-                    }
-                }
-            } else {
-                OutlinedTextField(
-                    value = pwd,
-                    onValueChange = { pwd = it },
-                    singleLine = true,
-                    label = { Text("密码") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            // 用户 m47766：取消原来的「短信验证码登录」。App 自己发码会被风控压到
+            // 4 位档、甚至直接 406（IP 级限频），这条路留着只会让用户白撞墙；
+            // 需要 6 位验证码的场景改走下面的「用网页版登录」。
+            OutlinedTextField(
+                value = pwd,
+                onValueChange = { pwd = it },
+                singleLine = true,
+                label = { Text("密码") },
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
 
             localErr?.let {
                 Spacer(Modifier.height(8.dp))
@@ -1251,34 +1196,24 @@ fun LoginScreen(vm: AppViewModel) {
             }
 
             Spacer(Modifier.height(14.dp))
-            Text(
-                if (byCaptcha) "改用密码登录" else "改用短信验证码登录",
-                color = skin.accent,
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .clickable { byCaptcha = !byCaptcha; localErr = null }
-                    .padding(8.dp),
-            )
-            Spacer(Modifier.height(6.dp))
-            // 验证码登录在新设备上最容易撞 -462 安全验证门（m45394），而密码登录
-            // 通常直接过。这句提示放在这，用户被挡住之前就知道还有别的路。
-            if (byCaptcha) {
+            // 用户 m47766：网页版登录不再藏在第二种入口里，它就是「拿短信验证码」
+            // 这条路的唯一出口 —— 做成和主按钮同级的实体按钮，一眼能看到。
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(skin.bg3)
+                    .clickable(enabled = !busy) { webLoginOpen = true },
+                contentAlignment = Alignment.Center,
+            ) {
                 Text(
-                    "验证码登录在新设备上容易触发安全验证；被挡住时可直接改用密码登录。",
-                    color = skin.text3,
-                    fontSize = 11.5.sp,
-                    modifier = Modifier.padding(horizontal = 8.dp),
+                    "用网页版登录（在网页里收 6 位验证码）",
+                    color = skin.accent,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
                 )
-                Spacer(Modifier.height(4.dp))
             }
-            Text(
-                "用网页版登录（在网页里收 6 位验证码）",
-                color = skin.accent,
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .clickable { webLoginOpen = true }
-                    .padding(8.dp),
-            )
             Spacer(Modifier.height(2.dp))
             Text(
                 "也可以先跳过，游客状态下每日推荐和搜索都能用。",
@@ -1402,7 +1337,6 @@ fun LoginScreen(vm: AppViewModel) {
                                     qr = null
                                     qrImage = null
                                     qrErr = null
-                                    byCaptcha = false
                                     localErr = "可以改用密码登录，密码登录一般不会再要安全验证"
                                 }
                                 .padding(vertical = 6.dp),
