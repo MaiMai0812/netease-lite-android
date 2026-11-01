@@ -4,7 +4,7 @@ import java.util.Properties
 //
 // 版本口径来自用户指定（m38831）：
 //   minSdk 26（Android 8.0）/ targetSdk 36 / compileSdk 36
-//   applicationId com.netease.lite，versionCode 15，versionName 1.2.3
+//   applicationId com.netease.lite，versionCode 30，versionName 1.1.2
 // 竖屏为主且不支持横屏 —— 屏幕方向锁在 Manifest 里（screenOrientation="portrait"），
 // 这样折叠屏展开、平板横置都不会把界面拉变形。
 //
@@ -18,7 +18,7 @@ plugins {
 
 // release 签名。口令放在 keystore/keystore.properties 而不是写在这个文件里：
 // 这个仓库不是公开的，但构建脚本经常被人复制粘贴，密钥口令跟着文件一起流出去
-// 比丢一个 2200 字节的 keystore 严重得多。properties 文件不存在时 release 就用
+// 比丢一个 2200 字节的 keystore 严重得多。Properties 文件不存在时 release 就用
 // 调试签名兜底 —— 那样装出来的包也能跑，只是不能用来覆盖安装正式包。
 val keystoreProps = Properties().apply {
     val f = rootProject.file("keystore/keystore.properties")
@@ -33,8 +33,8 @@ android {
         applicationId = "com.netease.lite"
         minSdk = 26
         targetSdk = 36
-        versionCode = 15
-        versionName = "1.2.3"
+        versionCode = 30
+        versionName = "1.1.2"
     }
 
     androidResources {
@@ -122,9 +122,14 @@ dependencies {
     // 而用户把 compileSdk 指定成 36，升上去就违背口径。
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
-    // 图片。源应用走主进程代理绕 neimg 的 502，Android 侧改成给 Coil 加 Referer 头。
+    // 图片。源应用走主进程代理给 neimg 的 502，Android 侧改成给 Coil 加 Referer 头。
     implementation("io.coil-kt:coil-compose:2.7.0")
 
     // SAF 目录索引（「本地扫描」用 ACTION_OPEN_DOCUMENT_TREE）。
     implementation("androidx.documentfile:documentfile:1.0.0")
+
+    // WebView 的 `addDocumentStartJavaScript` —— 往跨域的 `dl.reg.163.com` 表单 frame
+    // 里装 postMessage 桥用的。老系统 WebView（< 88）没有这个能力，运行时用
+    // `WebViewFeature.isFeatureSupported` 判，不支持就走「亮出官方页面让用户自己点」。
+    implementation("androidx.webkit:webkit:1.12.1")
 }

@@ -19,6 +19,7 @@ import com.netease.lite.model.parseRadio
 import com.netease.lite.model.parseSong
 import com.netease.lite.model.parseSongs
 import com.netease.lite.model.parseUser
+import android.webkit.CookieManager
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1146,7 +1147,7 @@ object Endpoints {
      * （见 [sendCaptcha] 的说明），用同一个 `CaptchaSend` 表达成功与失败：
      * [err] 为空即发送成功，[coolDownMs] 是服务端或本地约定的重发间隔。
      */
-    data class CaptchaSend(val err: String?, val coolDownMs: Long = 0)
+    data class CaptchaSend(val err: String?, val coolDownMs: Long = 0, val via: String = "api")
 
     data class LoginResult(val code: Int, val message: String, val verify: RiskVerify? = null) {
         val ok: Boolean get() = code == 200
@@ -1409,21 +1410,31 @@ object Endpoints {
     }
 
     /**
-     * 发送短信验证码 —— 用户 m47944 要求回到应用内，但**打的是网页端那条接口**。
+     * 发送短信验证码 —— **由 WebView 在 music.163.com 的页面会话里发**。
      *
      * 网页登录弹窗点「获取验证码」走的就是 `/api/sms/captcha/sent`（首页
      * `var GEnc = true`，`bc4q.redefine` 会把它改写成 `/weapi/sms/captcha/sent`
-     * 并做 weapi 加密），参数也只有 `{ cellphone, ctcode }` —— 和我们这里完全一样。
-     * 所以「位数不一样」不是接口差异，而是服务端把请求当成什么会话：这里先把
-     * 网页那套指纹补齐（访客 cookie + `os=pc`），用户在界面上只看到普通的一次发码。
+     * 并做 weapi 加密），参数也只有 `{ cellphone, ctcode }` —— 和我们原来发的一模一样，
+     * 但服务端给的仍然是 4 位码。
+     *
+     * 差别不在参数，在会话：服务端按这次请求所处的会话风险档决定发几位。网页是 6 位，
+     * 靠的是真浏览器环境 —— `sDeviceId` / `ntes_utid` / `WM_NI` / `WM_NIKE` /
+     * `__snaker__id` 这批 cookie 只有页面 JS 跑起来才生成，客户端再怎么拼 Referer /
+     * UA / `os=pc` 都补不出来，TLS 指纹也不一样（详见 [WebBridge]）。
+     *
+     * 所以这里先让 [WebBridge] 用隐藏 WebView 去发；WebView 不在（登录页没挂上）
+     * 或网页会话没起来时才回落到原生请求，保证用户不会因为这条路坏了就收不到码。
      */
     suspend fun sendCaptcha(phone: String, countrycode: String = "86"): CaptchaSend {
+        val national = normalizePhone(phone)
+        sendCaptchaViaWeb(national, countrycode)?.let { return it }
+
         ensureOsCookie()
         ensureVisitor()
         val j = try {
             Client.tryPost(
                 "/sms/captcha/sent",
-                JSONObject().put("cellphone", normalizePhone(phone)).put("ctcode", countrycode),
+                JSONObject().put("cellphone", national).put("ctcode", countrycode),
             )
         } catch (e: Exception) {
             return CaptchaSend(e.message?.takeIf { it.isNotBlank() } ?: "网络连接失败")
@@ -1436,15 +1447,80 @@ object Endpoints {
     }
 
     /**
-     * 手机号 + 验证码登录（用户 m47944 恢复；发码见 [sendCaptcha]）。
+     * 让 [WebBridge] 发一次验证码 —— **直接调网页自己那行 JS**。
      *
-     * 和密码登录同理：先走 App 方言（不撞网页方言那条 IP 级 `-462` 门，而且真的
-     * 在验码 —— 错码回 `503 验证码错误`）；网页方言三路口子只做兜底。
+     * 网页登录弹窗点「获取验证码」执行的就是 `bc4q('/api/sms/captcha/sent', {data})`，
+     * 页面里的 `GEnc` 改写会自动把它变成 `/weapi/sms/captcha/sent` 并由页面自己加密、
+     * 注入 csrf。这里不再自己拼 weapi，而是把网页那一击原样交给页面。
+     * `isBindPhone:false` 也照网页带上 —— 网页的 `yf6C()` 会先读它判断走普通发码
+     * 还是安全发码，然后才从 data 里删掉。
+     *
+     * @return WebView 不可用时 null，交给调用方回落。
+     */
+    private suspend fun sendCaptchaViaWeb(
+        national: String,
+        countrycode: String,
+    ): CaptchaSend? {
+        if (!WebBridge.attached) return null
+
+        var j: JSONObject? = runCatching {
+            WebBridge.callApi(
+                "/api/sms/captcha/sent",
+                JSONObject()
+                    .put("isBindPhone", false)
+                    .put("cellphone", national)
+                    .put("ctcode", countrycode),
+            )
+        }.getOrNull()
+
+        // 请求层不可用（页面改版 / NEJ 没加载出来）→ 退到「页面上下文里自己 fetch」，
+        // 仍然是网页会话，只是要我们自己拼 weapi。两条都失败才交给原生回落。
+        if (j == null || !j.has("code")) j = sendCaptchaViaWebFetch(national, countrycode)
+        if (j == null || !j.has("code")) return null
+
+        val code = j.optInt("code", 500)
+        // WebView 那套 cookie 抄回自己的 jar：后续回落请求的风险档也会好一些。
+        runCatching {
+            WebBridge.cookies().forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) CookieJar.set(k, v) }
+        }
+        if (code == 200 && j.opt("data") != false) return CaptchaSend(null, 60000, "web")
+        val msg = j.optString("message").ifEmpty { j.optString("msg") }
+            .ifEmpty { if (code == 406) "操作频繁，请稍候再试" else "发送失败" }
+        return CaptchaSend(msg, if (code == 405 || code == 406) 60000 else 0, "web")
+    }
+
+    /** 发码的次选：页面上下文里自己 fetch（请求层不可用时）。 */
+    private suspend fun sendCaptchaViaWebFetch(
+        national: String,
+        countrycode: String,
+    ): JSONObject? {
+        val cookies = runCatching { WebBridge.cookies() }.getOrNull() ?: return null
+        val csrf = cookies["__csrf"] ?: ""
+        val payload = JSONObject()
+            .put("cellphone", national)
+            .put("ctcode", countrycode)
+            .put("csrf_token", csrf)
+        val form = Weapi.encode(payload.toString())
+        return runCatching {
+            WebBridge.postForm("/weapi/sms/captcha/sent?csrf_token=${urlEncode(csrf)}", form)
+        }.getOrNull()
+    }
+
+    /**
+     * 手机号 + 验证码登录（发码见 [sendCaptcha]）。
+     *
+     * 顺序很重要：**先走网页会话**。验证码是网页会话发的，服务端把它记在那个会话名下；
+     * 换别处（App 方言 / 原生 cookie）去换票据，轻则 `503 验证码错误`，重则 `-462`
+     * 安全验证 —— 用户看到的就是「码明明对，登录就是不过」。所以先在同一个网页会话里
+     * 登录，票据（MUSIC_U）也从 WebView 的 CookieManager 抄回来；WebView 不在才退到
+     * App 方言 → 网页方言那几路口子。
      */
     suspend fun loginCaptcha(phone: String, captcha: String, countrycode: String = "86"): LoginResult {
+        val national = normalizePhone(phone)
+        loginCaptchaViaWeb(national, captcha, countrycode)?.let { return it }
+
         ensureOsCookie()
         ensureVisitor()
-        val national = normalizePhone(phone)
         val body = JSONObject()
             .put("phone", national)
             .put("countrycode", countrycode)
@@ -1485,6 +1561,108 @@ object Endpoints {
             )
         }
         return last
+    }
+
+    /**
+     * 在网页会话里登录，成功后把 `MUSIC_U` 从 CookieManager 抄进 [CookieJar]。
+     *
+     * 复刻网页登录弹窗那一串动作（`Shell.kt` 里 `hv2a` 那段）：
+     *
+     *     i4O = { countrycode, phone, rememberLogin, captcha }
+     *     l2G.vX0G(this.jd4s)                  // 先取设备令牌
+     *     this.jd4s(token)                     // 拿到后
+     *       Ar6d.checkToken = token
+     *       S6S.bFJ0K({ data: Ar6d })          // → captcha-login →
+     *                                          //   bc4q('/api/login/cellphone')
+     *
+     * **`checkToken` 是网页登录的一部分**，之前漏了它，等于提交了一次「没有设备
+     * 信息」的登录。现在补上：令牌由页面里的 Watchman SDK 现算（[WebBridge.getCheckToken]），
+     * 算不出来就按网页的降级路径留空。
+     *
+     * @return WebView 不可用时 null（交给调用方走回落）；服务端答了业务码就返回结果；
+     *   `-462` 会连同安全验证参数一起带出来。
+     */
+    private suspend fun loginCaptchaViaWeb(
+        national: String,
+        captcha: String,
+        countrycode: String,
+    ): LoginResult? {
+        if (!WebBridge.attached) return null
+
+        // 网页顺序：先取 checkToken，再提交。取不到就留空，照网页的降级路径走。
+        val checkToken = runCatching { WebBridge.getCheckToken() }.getOrNull().orEmpty()
+
+        val data = JSONObject()
+            .put("countrycode", countrycode)
+            .put("phone", national)
+            .put("rememberLogin", true)
+            .put("captcha", captcha)
+            .put("checkToken", checkToken)
+
+        // 主路：网页自己的请求层。网页降级配置 `GDegradeConfig.degradeLogin` 为真时用
+        // `captcha-login`（`/api/login/cellphone`），否则走 `mobile-login`
+        // （`/api/w/login/cellphone`）；拿不到 checkToken 时优先试前者。
+        val paths = if (checkToken.isNotEmpty()) {
+            listOf("/api/w/login/cellphone", "/api/login/cellphone")
+        } else {
+            listOf("/api/login/cellphone", "/api/w/login/cellphone")
+        }
+
+        var j: JSONObject? = null
+        for (path in paths) {
+            val payload = if (path.contains("/w/login")) {
+                JSONObject(data.toString()).put("type", "1").put("https", "true")
+            } else {
+                data
+            }
+            val r = runCatching { WebBridge.callApi(path, payload) }.getOrNull()
+            if (r != null && r.has("code")) { j = r; break }
+        }
+
+        // 次选：请求层不可用时，页面上下文里自己 fetch（仍是网页会话，只是自己拼 weapi）。
+        if (j == null || !j.has("code")) j = loginCaptchaViaWebFetch(data)
+        if (j == null || !j.has("code")) return null
+
+        val code = j.optInt("code", 500)
+        val msg = j.optString("message").ifEmpty { j.optString("msg") }
+
+        if (code == 200) {
+            // 票据在 WebView 的 cookie 里 —— 抄回来，App 后续所有请求才算登录。
+            val after = runCatching { WebBridge.cookies() }.getOrNull().orEmpty()
+            for ((k, v) in after) if (k.isNotBlank() && v.isNotBlank()) CookieJar.set(k, v)
+            runCatching { CookieManager.getInstance().flush() }
+            if (!CookieJar.isLoggedIn && j.optJSONObject("profile") != null) {
+                // 极端情况：cookie 读不到但服务端已经认了，至少别把人挡在门外。
+                return LoginResult(200, "登录成功")
+            }
+            return LoginResult(200, "登录成功")
+        }
+        if (isCredentialError(code)) return LoginResult(code, msg.ifBlank { "验证码错误" })
+        if (code == -462) {
+            val v = riskVerifyFrom(j)
+            return LoginResult(
+                -462,
+                if (v != null) msg.ifBlank { "需要安全验证" }
+                else "网易云要求先做一次安全验证，这次没拿到验证参数，可以改用密码登录再试",
+                v,
+            )
+        }
+        return LoginResult(code, msg.ifBlank { "登录失败" })
+    }
+
+    /** 登录的次选：页面上下文里自己 fetch（网页请求层不可用时）。 */
+    private suspend fun loginCaptchaViaWebFetch(data: JSONObject): JSONObject? {
+        val cookies = runCatching { WebBridge.cookies() }.getOrNull() ?: return null
+        val csrf = cookies["__csrf"] ?: ""
+        val withCsrf = JSONObject(data.toString()).put("csrf_token", csrf)
+        val form = Weapi.encode(withCsrf.toString())
+        for (path in listOf("/weapi/w/login/cellphone", "/weapi/login/cellphone")) {
+            val j = runCatching {
+                WebBridge.postForm("$path?csrf_token=${urlEncode(csrf)}", form)
+            }.getOrNull()
+            if (j != null && j.has("code")) return j
+        }
+        return null
     }
 
     /**
