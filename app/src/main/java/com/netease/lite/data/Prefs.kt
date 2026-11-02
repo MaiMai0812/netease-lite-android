@@ -162,6 +162,26 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(K_AUTO_SKIP, true)
         set(v) = sp.edit { putBoolean(K_AUTO_SKIP, v) }
 
+    /**
+     * 会员曲目换源（1.2.0）。**默认开**。
+     *
+     * 打开后遇到会员/付费曲目会改从第三方音源取同一首歌的音频来播，听到的字节
+     * 不再是网易 CDN 的。原理、实测与限制见 [com.netease.lite.api.Unblock] 顶部。
+     *
+     * 为什么默认开：这是本版本的主功能，默认关掉的后果是「下了会员曲还是报
+     * 暂无版权，而且没人知道要去设置里拨一下」—— 1.2.0 首版就是这么翻车的。
+     * 想只听网易源的人可以自己关。
+     *
+     * 写入时同步到 [com.netease.lite.api.Unblock.enabled]，让开关当场生效，
+     * 不用重启应用 —— 用户点完开关回到播放页，下一首就该按新设置走。
+     */
+    var unblockVip: Boolean
+        get() = sp.getBoolean(K_UNBLOCK_VIP, true)
+        set(v) {
+            sp.edit { putBoolean(K_UNBLOCK_VIP, v) }
+            com.netease.lite.api.Unblock.enabled = v
+        }
+
     /** 启动时打开的页面。空串 = 上次离开的那一页。 */
     var startPage: String
         get() = sp.getString(K_START_PAGE, "daily") ?: "daily"
@@ -306,6 +326,7 @@ class Prefs(context: Context) {
         private const val K_LIST_COVER = "list_cover"
         private const val K_AUTO_CHECKIN = "auto_checkin"
         private const val K_AUTO_SKIP = "auto_skip"
+        private const val K_UNBLOCK_VIP = "unblock_vip"
         private const val K_START_PAGE = "start_page"
         private const val K_CACHE_MAX = "cache_max"
         private const val K_DL_QUALITY = "dl_quality"

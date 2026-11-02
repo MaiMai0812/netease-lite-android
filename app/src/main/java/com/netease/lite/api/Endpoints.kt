@@ -113,6 +113,31 @@ object Endpoints {
         httpsUrl(raw).ifEmpty { null }
 
     /**
+     * 从 `data[0]` 里取播放直链，**必须走这里**，不要直接 `optString("url")`。
+     *
+     * ## 为什么（2026-11 的真实事故）
+     *
+     * 网易对会员曲（`fee=1`）在 `/api/song/enhance/player/url` 一族里回的是
+     * JSON `"url": null`。而 Android 的 `JSONObject.optString("url")` 遇到 JSON
+     * null 返回的是**字面量字符串 `"null"`**，不是空串。于是：
+     *
+     *   1. `httpsUrl("null")` 原样返回 `"null"`，`ifEmpty{}` 兜不住 →
+     *      `SongUrl.url = "null"`；
+     *   2. `ok = !url.isNullOrEmpty()` → **true**；
+     *   3. [Unblock.maybeReplace] 第一道闸 `if (info.ok && !info.trial) return info`
+     *      直接把结果放行 —— **换源一次都没跑**；
+     *   4. 播放器把 `"null"` 当相对路径交给 `FileDataSource`，报
+     *      `FileNotFoundException: null: open failed: ENOENT`，界面上是
+     *      「Source error」，还因为 ok=true 一路跳到下一首。
+     *
+     * 桌面端没这个坑（JS 里 `d.url || null` 就是真 null），所以表现为
+     * 「电脑能下、手机下不了」。`textOrNull` 早就把 `"null"` 归一化掉了，
+     * 只是取 url 时没用它 —— 现在统一从这里走。
+     */
+    private fun streamOf(d: JSONObject): String? =
+        textOrNull(d, "url")?.let { streamUrl(it) }
+
+    /**
      * 取一个「可能为 JSON null」的文本字段。
      *
      * Android 的 `JSONObject.optString(key)` 在值是 JSON `null` 时返回的是
@@ -300,9 +325,10 @@ object Endpoints {
 
         val d = data.optJSONObject(0) ?: JSONObject()
         val trial = d.optJSONObject("freeTrialInfo")
-        return SongUrl(
+        val link = streamOf(d)
+        val out = SongUrl(
             id = id,
-            url = streamUrl(d.optString("url")),
+            url = link,
             br = d.optInt("br", 0),
             size = d.optLong("size", 0L),
             level = textOrNull(d, "level"),
@@ -312,8 +338,9 @@ object Endpoints {
             // 只有试听片段（非会员点会员曲）必须能认出来：把 30 秒试听当整首播
             // 比直接失败更糟 —— 用户以为听上了。
             trial = trial != null,
-            playable = d.optString("url").isNotEmpty(),
+            playable = link != null,
         )
+        return Unblock.maybeReplace(out, quality)
     }
 
     /** 旧方言，部分老歌只在它下面有直链；[songUrlV1] 拿不到时兜底。 */
@@ -322,9 +349,10 @@ object Endpoints {
         val j = Client.tryGet("/api/song/enhance/player/url", mapOf("ids" to JSONArray().put(id).toString(), "br" to q.first))
         val data = j.optJSONArray("data") ?: return transportFailure(id, j)
         val d = data.optJSONObject(0) ?: JSONObject()
-        return SongUrl(
+        val link = streamOf(d)
+        val out = SongUrl(
             id = id,
-            url = streamUrl(d.optString("url")),
+            url = link,
             br = d.optInt("br", 0),
             size = d.optLong("size", 0L),
             fee = if (d.has("fee")) d.optInt("fee") else null,
@@ -332,8 +360,9 @@ object Endpoints {
             type = textOrNull(d, "type"),
             md5 = textOrNull(d, "md5"),
             trial = d.optJSONObject("freeTrialInfo") != null,
-            playable = d.optString("url").isNotEmpty(),
+            playable = link != null,
         )
+        return Unblock.maybeReplace(out, quality)
     }
 
     /**
@@ -786,11 +815,18 @@ object Endpoints {
         return j.optJSONObject("data")?.optBoolean("followed") ?: sub
     }
 
-    /** 歌手的专辑列表，歌手页的「专辑」区块用。 */
-    suspend fun artistAlbums(id: Long, limit: Int = 30, offset: Int = 0): List<Album> {
+    /**
+     * 歌手的专辑列表，歌手页的「专辑」区块用。
+     *
+     * 返回 [AlbumPage] 而不是裸 List（用户 m02044 第①点）：以前只取前 30 张、
+     * 也不知道后面还有没有，作品多的歌手（五月天 142 张、林俊杰 62 张）剩下的
+     * 专辑在安卓端**永远看不到**。接口本身支持 `offset`（实测翻页零重叠），
+     * 所以把 `more` 一起带回来，界面据此决定要不要给「加载更多」。
+     */
+    suspend fun artistAlbums(id: Long, limit: Int = 30, offset: Int = 0): AlbumPage {
         val j = Client.tryGet("/api/artist/albums/$id", mapOf("limit" to limit, "offset" to offset))
-        val arr = j.optJSONArray("hotAlbums") ?: return emptyList()
-        return (0 until arr.length()).mapNotNull { i ->
+        val arr = j.optJSONArray("hotAlbums") ?: return AlbumPage(emptyList(), false)
+        val albums = (0 until arr.length()).mapNotNull { i ->
             val a = arr.optJSONObject(i) ?: return@mapNotNull null
             Album(
                 id = a.optLong("id", 0L),
@@ -801,6 +837,10 @@ object Endpoints {
                 size = a.optInt("size", 0),
             )
         }
+        // `more` 缺省时按「这一页拿满了就假定还有」兜底：多请求一次不会漏专辑，
+        // 反过来（缺省当 false）会让后面的专辑永远出不来。
+        val more = if (j.has("more")) j.optBoolean("more") else albums.size >= limit
+        return AlbumPage(albums, more && albums.isNotEmpty())
     }
 
     /** 播客节目。节目本身不能播，真正的音源是 `mainSong`，所以这里直接返回 [Song]。 */
@@ -1708,6 +1748,13 @@ object Endpoints {
  * 页头「共 N 首」和底部那颗「加载更多」要不要出现。
  */
 data class SongPage(val songs: List<Song>, val total: Int, val more: Boolean)
+
+/**
+ * 歌手专辑的一页（用户 m02044 第①点）。
+ *
+ * [more] 表示服务端还有下一段，界面据此决定要不要继续给「加载更多」。
+ */
+data class AlbumPage(val albums: List<Album>, val more: Boolean)
 
 /**
  * `-462` 带回的一包安全验证参数（用户 m03593 第⑥点）。

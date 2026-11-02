@@ -1401,6 +1401,12 @@ private fun PlaySettings(vm: AppViewModel) {
         onChange = { vm.updateAutoSkip(it) },
     )
     SettingSwitch(
+        title = "会员曲目换源播放",
+        sub = "会员/付费曲放不了时，改从第三方音源取同一首歌的音频来播。听到的不是网易的音频",
+        checked = vm.unblockVip,
+        onChange = { vm.updateUnblockVip(it) },
+    )
+    SettingSwitch(
         title = "启动时自动签到",
         sub = "打开应用就顺手把每日签到点掉",
         checked = vm.autoCheckin,
@@ -2260,7 +2266,15 @@ fun ArtistPage(vm: AppViewModel, id: Long) {
             }
             if (vm.artistAlbums.isNotEmpty()) {
                 // 专辑墙用横向滚动，不占整屏高度（桌面版也是横向一排）。
-                SectionTitle("专辑", "共 ${vm.artistAlbums.size} 张")
+                // 分页（用户 m02044 第①点）：一页 30 张，还有下一段时在末尾多一格
+                // 「加载更多」；点它按当前列表长度当 offset 再取一页接在后面。
+                // 用「加载更多」而不是滑到底自动取，是因为横向 LazyRow 滑到边很容易
+                // 被误触（用户只是想看看最后那张是什么），自动加载会让列表一直变长。
+                SectionTitle(
+                    "专辑",
+                    if (vm.artistAlbumMore) "已加载 ${vm.artistAlbums.size} 张"
+                    else "共 ${vm.artistAlbums.size} 张",
+                )
                 androidx.compose.foundation.lazy.LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2287,6 +2301,32 @@ fun ArtistPage(vm: AppViewModel, id: Long) {
                                 overflow = TextOverflow.Ellipsis,
                                 lineHeight = 16.sp,
                             )
+                        }
+                    }
+                    if (vm.artistAlbumMore) {
+                        item {
+                            Column(
+                                Modifier
+                                    .width(112.dp)
+                                    .height(112.dp)
+                                    .clickable(enabled = !vm.artistAlbumLoading) {
+                                        vm.loadMoreArtistAlbums()
+                                    },
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    if (vm.artistAlbumLoading) "加载中…" else "加载更多",
+                                    color = skin.text2,
+                                    fontSize = 12.5.sp,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "已 ${vm.artistAlbums.size} 张",
+                                    color = skin.text3,
+                                    fontSize = 11.sp,
+                                )
+                            }
                         }
                     }
                 }

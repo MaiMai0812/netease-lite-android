@@ -94,7 +94,11 @@ class PlaceholderDataSourceFactory(private val context: Context) : DataSource.Fa
                 // 抛 IOException 而不是自己弹提示：ExoPlayer 会把它包成
                 // PlaybackException 交给 PlayerController 的 onPlayerError，
                 // 那里统一决定「提示什么」和「要不要跳下一首」。
-                throw IOException(r?.message ?: "取不到播放地址")
+                //
+                // 文案必须在这里就分清楚（2026-11）：`SongUrl.message` 只有网络层
+                // 失败时才有值，会员曲 / 下架时是空串 —— 直接 `?:` 兜底会抛出一个
+                // **空消息**的 IOException，界面上只剩「「歌名」」后面什么都没有。
+                throw IOException(reasonOf(r))
             }
             // 只换地址，位置/长度/自定义头全部照旧 —— 用 withUri 而不是重建 DataSpec，
             // seek 过的位置（`spec.position`）也就跟着保留下来了。
@@ -104,6 +108,28 @@ class PlaceholderDataSourceFactory(private val context: Context) : DataSource.Fa
 
     override fun createDataSource(): DataSource =
         ResolvingDataSource(upstream.createDataSource(), resolver)
+
+    /**
+     * 把「为什么没取到地址」翻成用户能看懂的一句话。
+     *
+     * 三档优先级，与 `Downloader` 的报错口径一致：
+     *  1. 网络层有话说（`failed = true` 且带 message）—— 原样用它；
+     *  2. `fee == 1` —— 会员/付费专享，换源也没顶上来；
+     *  3. 其余 —— 没版权或已下架。
+     *
+     * 2026-11 之前这里写的是 `r?.message ?: "取不到播放地址"`，而会员曲的
+     * `message` 是**空串**（不是 null），于是弹出来的提示只有歌名、原因是一片
+     * 空白 —— 用户报的「无法播放时要弹出原因」实际什么都没看到。
+     */
+    private fun reasonOf(r: com.netease.lite.model.SongUrl?): String {
+        if (r == null) return "取不到播放地址"
+        if (r.failed && r.message.isNotEmpty()) return r.message
+        return if (r.fee == 1) {
+            "需要会员或付费，换源也没找到这首的可用音频"
+        } else {
+            "暂无版权或已下架"
+        }
+    }
 
     companion object {
         /**

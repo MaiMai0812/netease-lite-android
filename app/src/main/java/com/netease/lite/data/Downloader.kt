@@ -8,6 +8,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.netease.lite.api.Client
 import com.netease.lite.api.Endpoints
+import com.netease.lite.api.Unblock
 import com.netease.lite.model.Artist
 import com.netease.lite.model.Song
 import com.netease.lite.model.SongUrl
@@ -298,10 +299,19 @@ class Downloader(
 
         var stream: SongUrl? = null
         var lastMsg = ""
+        // 「服务端答了、但明确说这是会员曲」的那一条。
+        //
+        // 必须单独记：下面那个循环是从高档往低档退的，而 `lastMsg` 每轮都被
+        // 覆盖 —— 会员曲在 standard 档往往回的是「没版权」而不是「要会员」，
+        // 于是最后一轮把前面那条真正的原因盖掉，用户看到的永远是「暂无版权
+        // 或已下架」（2026-11 实测复现）。这里只要见过一次 fee==1 就记住它，
+        // 最后报错时优先用它。
+        var vipDenied = false
         for (lv in order.drop(at)) {
             val r = runCatching { Endpoints.resolveUrl(task.songId, lv) }.getOrNull()
             if (r == null) { lastMsg = "网络连接失败"; break }
             if (r.ok && (r.type == "mp3" || r.type == "flac")) { stream = r; break }
+            if (r.fee == 1) vipDenied = true
             // 私有容器（m4a / 加密档）不落盘：用户拿到的会是打不开的文件。
             lastMsg = when {
                 r.failed -> r.message.ifEmpty { "取流失败" }
@@ -321,7 +331,23 @@ class Downloader(
         val s = stream
         val url = s?.url
         if (s == null || url == null) {
-            update(task.key) { it.copy(state = State.ERROR, error = lastMsg.ifEmpty { "下载失败" }) }
+            // 见过 fee==1 就按会员曲说，并把「怎么开换源」指出来 —— 否则用户
+            // 只会以为这首歌真的下架了，压根不知道有这个开关。
+            //
+            // 换源开着却仍然失败时，把 Unblock 记下的**具体原因**附在后面
+            // （连不上 / 不是 JSON / 没有音源 / 格式认不出）。这一行是排查
+            // 「电脑能下、手机下不了」时唯一的线索来源（2026-11）。
+            val why = Unblock.lastError.takeIf { it.isNotEmpty() }
+            val tail = if (why != null) "（$why）" else ""
+            val msg = when {
+                vipDenied && !Unblock.enabled ->
+                    "需要会员或付费，无法下载 —— 可在 设置 →「会员曲目换源播放」里打开换源"
+                vipDenied -> "需要会员或付费，换源也没找到这首歌的可用音频$tail"
+                !lastMsg.contains("已下架") && Unblock.enabled ->
+                    "换源也没找到可用的音频$tail，网易这边同样没有直链（可能已下架或仅限会员）"
+                else -> lastMsg.ifEmpty { "下载失败" }
+            }
+            update(task.key) { it.copy(state = State.ERROR, error = msg) }
             return
         }
 
@@ -343,6 +369,9 @@ class Downloader(
         }
 
         val ext = if (s.type == "flac") ".flac" else ".mp3"
+        // 换源拿到的档位**不一定**是请求的那一档：请求无损、但对方只有 320k 时，
+        // 直链是 MP3。文件名里的音质标签要按实际拿到的写，否则标签会撒谎（1.2.0）。
+        val usedQuality = if (s.fromUnblock && !s.level.isNullOrEmpty()) s.level!! else task.quality
         // 文件名模板与桌面版 `applyTemplate` 的占位符一致，见 companion 的 applyTemplate。
         val fileName = sanitize(
             applyTemplate(
@@ -351,7 +380,7 @@ class Downloader(
                 artist = task.artistText,
                 firstArtist = task.artistText.substringBefore("/").trim(),
                 album = task.album,
-                quality = QUALITY_TAG[task.quality] ?: task.quality,
+                quality = QUALITY_TAG[usedQuality] ?: usedQuality,
             ),
         ) + ext
 

@@ -47,6 +47,15 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
     /** songId -> [Entry]。 */
     private val map = LinkedHashMap<Long, Entry>()
 
+    /**
+     * `content://` 地址 -> 文件修改时间（毫秒）的内存缓存。
+     *
+     * 只给「已下载音乐」排序用。文件一旦被删/被换，[forget]/[remove]/[adopt] 会清掉
+     * 对应项（见 [save]），所以缓存不会长期说谎；真要说谎也只是排序位置差一点，
+     * 不影响播放和下载。
+     */
+    private val mtimeCache = HashMap<String, Long>()
+
     /** 扫过的目录（树 URI），用于界面上显示「来自 …」。 */
     var dirs: List<String> = emptyList()
         private set
@@ -99,8 +108,54 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
         false
     }
 
+    /**
+     * 本地文件的「上次修改时间」（毫秒），取不到返回 0。
+     *
+     * 给「已下载音乐」按时间从新到旧排序用的兜底（m00001 第④点）。
+     *
+     * 为什么要它：[AppViewModel.downloadTimes] 只记**本次版本之后**下载完成的时间，
+     * 而用户升级前就下好的一大批歌在时间表里根本没有记录 —— 它们统统回落到 0，
+     * 于是一开页就全挤在列表最后、内部还按服务端订单排，看起来就是「没按时间排」
+     * （2026-11 用户报的第 3 条）。文件系统的修改时间对所有已存在的文件都有效，
+     * 不需要任何历史账本，所以拿它当第二依据最稳。
+     *
+     * 拿不到（老 ROM 不支持、URI 失效）就回 0，调用方自己决定怎么排。
+     */
+    fun lastModifiedOf(uri: String): Long = try {
+        mtimeCache[uri] ?: run {
+            val t = DocumentFile.fromSingleUri(context, Uri.parse(uri))?.lastModified() ?: 0L
+            // 0 也缓存：取不到（URI 失效、老 ROM）时每次都去查一遍是白烧 IO，
+            // 而这一页每次进入都会重算排序，几千首就是几千次 ContentResolver 查询。
+            mtimeCache[uri] = t
+            t
+        }
+    } catch (e: Exception) {
+        0L
+    }
+
+    /**
+     * 批量取修改时间，**一次算完**。
+     *
+     * 用户 m02111 报的「已下载音乐页明显卡顿」就是逐条调 [lastModifiedOf] 引起的：
+     * 排序比较器里每比较一次就查一次 `ContentResolver`，n 首歌排序要做 O(n log n)
+     * 次查询，几千首时主线程直接卡住。这里先把时间全部取出来做成 Map，
+     * 排序时只查内存。
+     *
+     * 已经是 IO 线程调用方（[com.netease.lite.AppViewModel.loadDownloads] 在
+     * `withContext(Dispatchers.IO)` 里调它），内部不再切线程。
+     */
+    fun lastModifiedMap(ids: Collection<Long>): Map<Long, Long> {
+        val out = HashMap<Long, Long>(ids.size)
+        for (id in ids) {
+            val uri = map[id]?.uri ?: continue
+            out[id] = lastModifiedOf(uri)
+        }
+        return out
+    }
+
     fun forget() {
         map.clear()
+        mtimeCache.clear()
         dirs = emptyList()
         prefs.localTreeUri = ""
         save()
@@ -119,6 +174,8 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
      */
     fun adopt(id: Long, uri: String, quality: String = "") {
         map[id] = Entry(uri, quality)
+        // 新文件刚写盘，缓存里若有同一 id 的旧时间就是错的，清掉让它重新读一次。
+        uriOf(id)?.let { mtimeCache.remove(it) }
         save()
     }
 

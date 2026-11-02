@@ -195,11 +195,20 @@ class PlayerController(private val scope: CoroutineScope) {
             }
             // onFailure 那条路也一样：上层在 autoSkip 打开时会调 player.next()，
             // 那又是一次「回调里发命令」。统一挪到回调返回之后。
+            //
+            // ⚠️ 这里**只**回调，不自己跳下一首。
+            //
+            // 原来这里是「先 onFailure()，再 seekToNextMediaItem()」。而上层
+            // （AppViewModel.bindPlayer 的 onFailure）在 autoSkip 打开时**也会**
+            // 调 player.next() —— 两条命令叠加，用户看到的就是「一首放不了，
+            // 队列直接往下跳过两首」，而且因为走的是跳过分支，失败原因根本没
+            // 机会显示出来（2026-11 用户实测报的正是这两条）。
+            //
+            // 跳不跳、跳几首，是上层的策略（它知道 autoSkip 开关、也知道队列
+            // 有多长）；播放器只管把「哪首失败了、为什么」报上去。
             val why = friendly(error)
             main.post {
                 onFailure?.invoke(song, why)
-                // 跳到下一首，别卡在坏歌上。
-                controller?.seekToNextMediaItem()
             }
         }
 
@@ -215,7 +224,38 @@ class PlayerController(private val scope: CoroutineScope) {
         androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
         androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED,
         -> "文件损坏或格式不支持"
-        else -> error.message?.take(80) ?: "播放失败"
+        else -> deepestMessage(error) ?: "播放失败"
+    }
+
+    /**
+     * 沿着 cause 链找到**最里面那句有用的话**。
+     *
+     * 为什么不能只看 `error.message`（2026-11 实测）：会员曲拿不到直链时，
+     * 数据源层抛的是 `IOException("需要会员或付费，换源也没找到…")`，但 ExoPlayer
+     * 会一路包成
+     *
+     *     PlaybackException("Source error")
+     *       └─ ExoPlaybackException("Source error")
+     *            └─ IOException("需要会员或付费，换源也没找到…")
+     *
+     * 外层两条的消息都是毫无信息量的 `"Source error"`（用户看到的正是这句），
+     * 真正的原因压在最里层。这里从外往里走，保留**最后一条非空**的消息；
+     * 全是空就返回 null，交给调用方的兜底文案。
+     *
+     * 顺带把 `FileNotFoundException: null: open failed` 这种也接住 —— 它是
+     * `url` 被解析成字面量 `"null"` 时的特征报错，见 `Endpoints.streamOf`。
+     */
+    private fun deepestMessage(error: Throwable): String? {
+        var best: String? = null
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 8) {
+            val m = cur.message?.trim()
+            if (!m.isNullOrEmpty()) best = m.take(120)
+            cur = cur.cause
+            depth++
+        }
+        return best
     }
 
     // ------------------------------------------------------------ 连接

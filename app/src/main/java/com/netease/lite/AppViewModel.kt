@@ -54,6 +54,15 @@ import kotlinx.coroutines.withContext
 private const val ALL_SONGS_PAGE = 100
 
 /**
+ * 歌手页「专辑」墙一次拉多少张（用户 m02044 第①点）。
+ *
+ * 30 是原来写死的一页量，实测接口 `limit` 能远大于 30、`offset` 翻页零重叠
+ * （五月天 2116 有 142 张：100 + 42 两页取全）。保持 30 只是为了让首屏快、
+ * 后面的专辑由「加载更多」按需补齐。
+ */
+private const val ARTIST_ALBUM_PAGE = 30
+
+/**
  * 全应用的状态中枢。
  *
  * 桌面版把所有状态摊在 `store.js` 的裸对象上、事件用 `store.emit` 广播；
@@ -88,6 +97,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var autoCheckin: Boolean by mutableStateOf(prefs.autoCheckin)
         private set
     var autoSkip: Boolean by mutableStateOf(prefs.autoSkip)
+        private set
+    /** 会员曲目换源（1.2.0）。见 [com.netease.lite.api.Unblock]。 */
+    var unblockVip: Boolean by mutableStateOf(prefs.unblockVip)
         private set
     var startPage: String by mutableStateOf(prefs.startPage)
         private set
@@ -310,8 +322,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     var artistAllLoading: Boolean by mutableStateOf(false)
         private set
-    /** 歌手的专辑墙（桌面版歌手页底部那一片）。 */
-    var artistAlbums: List<Album> by mutableStateOf(emptyList())
+    /**
+     * 歌手的专辑墙（桌面版歌手页底部那一片）。
+     *
+     * 分页加载（用户 m02044 第①点）：以前一次只取 30 张就完事，作品多的歌手
+     * （五月天 142 张、林俊杰 62 张）后面那些专辑在安卓端永远看不到。
+     * 现在一页 30 张，滑到横向列表末尾时按 [artistAlbumMore] 决定要不要再取。
+     */
+    val artistAlbums = mutableStateListOf<Album>()
+
+    /** 专辑墙还有下一页 —— 横向列表尾部的「加载更多」据此显示。 */
+    var artistAlbumMore: Boolean by mutableStateOf(false)
+        private set
+
+    var artistAlbumLoading: Boolean by mutableStateOf(false)
+        private set
     /**
      * 第⑬点：播放页点歌手名、而这首歌不止一位歌手时，从下方升起的选择面板。
      *
@@ -368,6 +393,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         restoreAccount()
+        // 换源开关要在任何一次取流之前就位：`Unblock.enabled` 是进程级静态量，
+        // 冷启动后默认 false，不能等用户进设置页点一下才生效（1.2.0）。
+        com.netease.lite.api.Unblock.enabled = prefs.unblockVip
         recent.addAll(songsFromJsonArray(prefs.recent))
         // 本地索引是上次退出时留下的，启动就把它读进来（用户 m05071 第②点）：
         // 侧栏「已下载音乐」的角标不用等进过那一页才显示，进页面时 loadDownloads
@@ -663,6 +691,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun updateListCover(v: Boolean) { listCover = v; prefs.listCover = v }
     fun updateAutoCheckin(v: Boolean) { autoCheckin = v; prefs.autoCheckin = v }
     fun updateAutoSkip(v: Boolean) { autoSkip = v; prefs.autoSkip = v }
+    // prefs.unblockVip 的 setter 会顺带把 Unblock.enabled 写掉，所以这里只写 prefs
+    fun updateUnblockVip(v: Boolean) { unblockVip = v; prefs.unblockVip = v }
     fun updateStartPage(v: String) { startPage = v; prefs.startPage = v }
     fun updateCacheMax(v: Int) { cacheMax = v; prefs.cacheMax = v }
     fun updateDownloadQuality(v: String) { downloadQuality = v; prefs.downloadQuality = v }
@@ -752,9 +782,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // （PlayerController 那边调 persist()），不是每次 tick 都写。
         player.onQueueChanged = { persistQueue() }
         player.onFailure = { song, why ->
-            // 自动跳过与手动切歌走同一条路：让 PlayerController 里那段
-            // `seekToNextMediaItem()` 的结果与菜单里的「下一首」完全一致。
-            if (autoSkip && player.queueSize > 1) player.next() else error = if (song != null) "「${song.name}」$why" else why
+            // 自动跳过：只跳**一首**，并且把原因说出来。
+            //
+            // 之前这里有两个问题（2026-11 用户实测）：
+            //   1. 跳两首：这段代码调 player.next()，而 PlayerController 的
+            //      onPlayerError 自己也会 seekToNextMediaItem() —— 一次失败被
+            //      两条命令各推一格。现在下层已经不再自己跳，只在这里跳一次。
+            //   2. 不弹原因：走 `if (autoSkip)` 分支时 error 从来没被赋值，
+            //      用户只看到歌被跳走、不知道为什么。现在两条分支都先说明原因，
+            //      再决定要不要跳。
+            val msg = if (song != null) "「${song.name}」$why" else why
+            error = msg
+            if (autoSkip && player.queueSize > 1) player.next()
         }
         // 用户 m48583 第②点：本地文件打不开/解不开时，明确告知「已转为在线资源」。
         // 只在真的从本地回落到在线时弹，纯在线播放失败仍走 [player.onFailure]。
@@ -1503,14 +1542,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 桌面版歌手页有头像、简介、粉丝数；这里原来只传了 id、名字留空 ——
         // 于是页头永远是「歌手」两个字。补一次 artistDetail。
         val d = runCatching { Endpoints.artistDetail(id) }.getOrNull()
-        val albums = runCatching { Endpoints.artistAlbums(id, 30) }.getOrDefault(emptyList())
+        val page = runCatching { Endpoints.artistAlbums(id, ARTIST_ALBUM_PAGE, 0) }.getOrNull()
         val songs = Endpoints.artistSongs(id, 100)
         val hot = runCatching { Endpoints.artistHotSongs(id) }.getOrDefault(emptyList())
         withContext(Dispatchers.Main) {
             artistDetail = d ?: ArtistProfile(id = id)
-            artistAlbums = albums
+            artistAlbums.clear()
+            page?.albums?.let { artistAlbums.addAll(it) }
+            artistAlbumMore = page?.more == true
+            artistAlbumLoading = false
             artistSongs.clear(); artistSongs.addAll(songs)
             artistHot.clear(); artistHot.addAll(hot)
+        }
+    }
+
+    /**
+     * 专辑墙「加载更多」：接在当前列表后面（用户 m02044 第①点）。
+     *
+     * 用列表当前的 size 当 offset（服务端按 0/30/60… 分页），不另存页码 ——
+     * 页码和列表长度各记一份时，中间漏掉一页就再也对不上。
+     * 翻页边界偶尔重复给同一张专辑，按 id 去重后再加。
+     */
+    fun loadMoreArtistAlbums() {
+        val offset = artistAlbums.size
+        if (artistAlbumLoading || !artistAlbumMore || offset == 0) return
+        val id = (route as? Route.Artist)?.id ?: return
+        viewModelScope.launch {
+            artistAlbumLoading = true
+            try {
+                val r = Endpoints.artistAlbums(id, ARTIST_ALBUM_PAGE, offset)
+                withContext(Dispatchers.Main) {
+                    val seen = artistAlbums.map { it.id }.toHashSet()
+                    val add = r.albums.filter { !seen.contains(it.id) }
+                    artistAlbums.addAll(add)
+                    // 回了空页就是到底了 —— 只看 more 的话，若服务端一直说 more
+                    // 就会陷入「点一次什么也没多」的死循环。
+                    artistAlbumMore = r.more && add.isNotEmpty()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { toast = "专辑加载失败：${e.message ?: "网络错误"}" }
+            } finally {
+                withContext(Dispatchers.Main) { artistAlbumLoading = false }
+            }
         }
     }
 
@@ -1730,10 +1803,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // songDetail 一次别塞太多 id：索引可能有几千首，分批取。
             val out = ArrayList<Song>()
             ids.chunked(200).forEach { out.addAll(Endpoints.songDetail(it)) }
-            // 按下载时间从新到旧（m00001 第④点）。没有时间记录的（老版本下好的、
-            // 从未登记过的）排在最后，内部仍按服务端顺序，不会塌成随机。
+            // 按下载时间从新到旧（m00001 第④点）。
+            //
+            // 时间来源有两级，缺一不可：
+            //   1. `downloadTimes` 账本 —— 本次版本之后下载的歌有精确记录；
+            //   2. 文件本身的 lastModified —— 升级前就下好的那一大批没有账本记录，
+            //      原来它们统统回落到 0、全挤在列表末尾，用户看到的就是「根本没按
+            //      时间排」（2026-11 第 3 条）。文件时间对这些老文件同样有效。
+            //
+            // 两样都取不到才回 0，并且用 sortedWith 的稳定性保住服务端原顺序，
+            // 不会塌成随机。
+            //
+            // 文件时间必须**先批量取完再排序**（用户 m02111 第④点）：原来写在
+            // 比较器里 `local.lastModifiedOf(...)`，Comparator 每次比较都查一次
+            // ContentResolver，n 首排序就是 O(n log n) 次 IPC，几百首就肉眼可见地卡。
             val times = downloadTimes()
-            val sorted = out.sortedWith(compareByDescending<Song> { times[it.id] ?: 0L })
+            val mtimes = local.lastModifiedMap(out.map { it.id })
+            val sorted = out.sortedWith(
+                compareByDescending<Song> { s ->
+                    times[s.id] ?: mtimes[s.id] ?: 0L
+                }
+            )
             withContext(Dispatchers.Main) {
                 downloadSongs.clear(); downloadSongs.addAll(sorted)
             }

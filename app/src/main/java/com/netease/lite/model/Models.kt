@@ -216,8 +216,17 @@ data class SongUrl(
     val failed: Boolean = false,
     val code: Int = 0,
     val message: String = "",
+    /**
+     * 这条直链的来源（1.2.0）。除了 'netease' 只会有 'unblock' ——
+     * 表示音频来自第三方音源，不是网易 CDN 的字节。
+     * 界面要能如实显示这一点，否则「音质怎么怪怪的」永远查不出来。
+     */
+    val src: String = "netease",
 ) {
     val ok: Boolean get() = !url.isNullOrEmpty()
+
+    /** 这条结果是不是换源来的（1.2.0）。 */
+    val fromUnblock: Boolean get() = src == "unblock"
 }
 
 // ---------------------------------------------------------------- 解析
