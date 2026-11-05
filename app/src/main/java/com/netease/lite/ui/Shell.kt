@@ -149,9 +149,33 @@ fun AppShell(vm: AppViewModel) {
     // 判断把顶栏和迷你播放条藏起来，保持「整页盖住外壳」的观感。
 
     // 系统返回（手势或三键）等价于自带返回箭头（第⑦点）：
-    // 抽屉开着就关抽屉，否则回退栈里退一层；栈空时才交回系统（退出应用）。
-    BackHandler(enabled = drawer.isOpen || vm.canGoBack) {
-        if (drawer.isOpen) scope.launch { drawer.close() } else vm.goBack()
+    // 抽屉开着就关抽屉，否则回退栈里退一层。
+    //
+    // 回退栈空了也不直接放行给系统（用户 m02762 第②③点）：
+    // ② 原来这里 `enabled = drawer.isOpen || vm.canGoBack`，栈空时 BackHandler 是
+    //    关着的，按键落回系统 → Activity 直接结束。用户觉得「按返回就退出软件」是
+    //    个 bug，其实是他还停在一个「看起来像首页」的页面（搜索页、某首歌单）上，
+    //    而那一页恰好没被压栈。真正的压栈漏洞在 [AppViewModel.search]，已经补了；
+    //    这里再加一道兜底，无论回退栈怎么来的，返回都不会一步退出。
+    // ③ 「再次返回退出应用」：第一次按只弹 Toast 并记下时间，两秒内再按才真退出。
+    //    退出走 Activity.finish()（等价于系统的默认行为），不额外调用
+    //    Process.killProcess —— 那会让下次冷启动丢掉 MediaController 的恢复。
+    val ctx = LocalContext.current
+    var lastBackAt by remember { mutableStateOf(0L) }
+    BackHandler(enabled = true) {
+        when {
+            drawer.isOpen -> scope.launch { drawer.close() }
+            vm.canGoBack -> vm.goBack()
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackAt <= 2000L) {
+                    (ctx as? android.app.Activity)?.finish()
+                } else {
+                    lastBackAt = now
+                    vm.notify("再次返回退出应用")
+                }
+            }
+        }
     }
 
     ModalNavigationDrawer(

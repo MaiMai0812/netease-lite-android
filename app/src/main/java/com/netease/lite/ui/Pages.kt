@@ -251,7 +251,11 @@ fun SongList(
                     )
                 }
             }
-            items(shown.size) { i ->
+            // key 必须给（用户 m02762 第④点）：不给 key 时 LazyColumn 用**下标**认身份，
+            // 列表一换（下载完一首、回到这一页刷新）每行的身份就全变了 —— 已经组合好的
+            // item 全部作废、重新组合一遍（封面重新解码、菜单重新构建），哪怕内容一字未改。
+            // 给了 key 之后同一首歌还是同一行，Compose 直接复用，只有真正变化的行才重组。
+            items(shown.size, key = { shown[it].id }) { i ->
                 val song = shown[i]
                 SongRow(
                     song = song,
@@ -1093,8 +1097,13 @@ fun DownloadsPage(vm: AppViewModel) {
         //     挪回「正在下载」页，那里有错误原因）；
         //   - 那行路径（`content://…/Music/网易云音乐 Lite`）对用户没有意义 ——
         //     他知道歌在哪也改不了，要改去设置页改。
+        // 骨架屏只在**手上没有列表**时才出现（用户 m02762 第④点）。
+        // `pageLoading` 是全局开关，而 [AppViewModel.loadDownloads] 每进一次这一页
+        // 都会跑一遍；原来只要它为真就把已有列表整块换成「读取中」，读完再换回来 ——
+        // 用户看到的是「列表闪一下、最后一下卡一下」，而这一页的数据本来就已经在
+        // 屏幕上了，没有理由先擦掉再画一遍。
         when {
-            vm.pageLoading -> LoadingBlock("读取中")
+            vm.pageLoading && vm.downloadSongs.isEmpty() -> LoadingBlock("读取中")
             vm.downloadSongs.isEmpty() -> EmptyState(
                 "本机索引里还没有歌",
                 "在上面的歌曲菜单里点「下载」，文件会存到设置里那个下载地址（默认 " +
@@ -1878,6 +1887,7 @@ fun SearchPage(vm: AppViewModel) {
                             HardShadowBox(radius = skin.radii.baseDp) {
                                 Box(Modifier.skinBorder(skin.radii.baseDp).clip(RoundedCornerShape(skin.radii.baseDp))) {
                                     Cover(al.cover, 112.dp, skin.radii.baseDp)
+                                    AlbumDateBadge(al.publishTime)
                                 }
                             }
                             Spacer(Modifier.height(6.dp))
@@ -2290,6 +2300,10 @@ fun ArtistPage(vm: AppViewModel, id: Long) {
                             HardShadowBox(radius = skin.radii.baseDp) {
                                 Box(Modifier.skinBorder(skin.radii.baseDp).clip(RoundedCornerShape(skin.radii.baseDp))) {
                                     Cover(al.cover, 112.dp, skin.radii.baseDp)
+                                    // 发行时间（用户 m02762 第①点）：电脑端专辑卡右下角
+                                    // 已有这行小字，安卓端跟着加。只画日期不画「-」——
+                                    // 搜索结果里的专辑对象没有 publishTime，硬画更难看。
+                                    AlbumDateBadge(al.publishTime)
                                 }
                             }
                             Spacer(Modifier.height(6.dp))

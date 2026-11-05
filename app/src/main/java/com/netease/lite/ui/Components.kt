@@ -8,6 +8,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -170,13 +171,60 @@ fun HardShadowBox(
     }
 }
 
-/** 封面。Coil 会自己走我们配的 Referer 头（见 NeteaseLiteApp 的 ImageLoader）。 */
+/**
+ * 专辑卡封面右下角的发行时间（用户 m02762 第①点）。
+ *
+ * 电脑端专辑卡早就有这行小字（`netease-lite/renderer/js/views.js` 的 `.card-date`），
+ * 安卓端一直没有 —— 同一个歌手页两边看到的信息量不一样。这里补齐，口径与电脑端
+ * 一致：只给到日（[fmtDate]），没有 `publishTime` 就整块不画（搜索结果的专辑对象
+ * 没有这个字段，硬画一个「-」比不画更难看）。
+ *
+ * 两个细节：
+ * - 用 `matchParentSize()` 铺满封面再靠右下对齐，**不往外层 Column 里加一行** ——
+ *   加了会让这张卡变高，同一行里其他卡片的专辑名基线跟着错位。
+ * - 白字带一层黑阴影：封面颜色不可控，纯白字在浅色封面上会糊成一片。
+ */
+@Composable
+fun BoxScope.AlbumDateBadge(publishTime: Long, modifier: Modifier = Modifier) {
+    val date = fmtDate(publishTime)
+    if (date.isEmpty()) return
+    Box(
+        modifier
+            .matchParentSize()
+            .padding(end = 5.dp, bottom = 4.dp),
+        contentAlignment = Alignment.BottomEnd,
+    ) {
+        Text(
+            date,
+            color = Color.White,
+            fontSize = 9.5.sp,
+            lineHeight = 10.sp,
+            style = androidx.compose.ui.text.TextStyle(
+                shadow = androidx.compose.ui.graphics.Shadow(
+                    color = Color.Black.copy(alpha = 0.75f),
+                    offset = Offset(0f, 1f),
+                    blurRadius = 3f,
+                ),
+            ),
+        )
+    }
+}
+
+/**
+ * 封面。Coil 会自己走我们配的 Referer 头（见 NeteaseLiteApp 的 ImageLoader）。
+ *
+ * [crossfade] 默认开（单张大图、详情页头像这类「一次只出现一张」的地方，淡入好看）；
+ * 列表里的行封面必须传 false（用户 m02762 第④点）：一屏十几二十行同时进场时，
+ * 每张图各开一个 200ms 淡入动画 = 十几个并行的动画时钟 + 十几层离屏合成，
+ * 在「列表刚替换完」那一下集中爆发，正是用户说的「加载到最后一下卡一下」。
+ */
 @Composable
 fun Cover(
     url: String?,
     size: Dp,
     radius: Dp = 8.dp,
     modifier: Modifier = Modifier,
+    crossfade: Boolean = true,
 ) {
     Box(
         modifier
@@ -186,7 +234,7 @@ fun Cover(
     ) {
         if (!url.isNullOrEmpty()) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current).data(url).crossfade(true).build(),
+                model = ImageRequest.Builder(LocalContext.current).data(url).crossfade(crossfade).build(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
@@ -454,9 +502,10 @@ fun SongRow(
                 }
             }
         }
-        // 封面圆角比卡片小一号：街机风卡片圆角是 0，封面也不该突然变圆
+        // 封面圆角比卡片小一号：街机风卡片圆角是 0，封面也不该突然变圆。
+        // crossfade = false：列表行封面（理由见 [Cover] 的注释）。
         if (showCover) {
-            Cover(song.cover, 44.dp, s.radii.baseDp.coerceAtMost(8.dp))
+            Cover(song.cover, 44.dp, s.radii.baseDp.coerceAtMost(8.dp), crossfade = false)
             Spacer(Modifier.width(11.dp))
         }
         Column(Modifier.weight(1f)) {

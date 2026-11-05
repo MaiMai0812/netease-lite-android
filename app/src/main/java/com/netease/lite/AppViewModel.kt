@@ -238,6 +238,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 「已下载音乐」页的列表：本地索引里那些歌的完整信息。 */
     val downloadSongs = mutableStateListOf<Song>()
+
+    /**
+     * songId -> 歌曲详情，只给「已下载音乐」用（用户 m02762 第④点）。
+     *
+     * 这一页每次进来都要把索引里每首歌的详情补齐，而索引本身几乎不变 ——
+     * 不缓存的话每次进页面都是一次完整的服务端往返，回来那一刻再整块换列表。
+     * 缓存不设上限：一首 Song 只有几百字节，几千首也就几百 KB，而它是这个
+     * 页面「第二次打开是瞬时的」的全部前提。
+     *
+     * 只增不改：歌名/封面在网易那边基本不会变，真变了下次清索引（[forgetLocal]）
+     * 会一起清掉。不放进 `mutableStateOf` —— 它不参与任何界面渲染，只做查询。
+     */
+    private val detailCache = HashMap<Long, Song>()
     var localDir: String by mutableStateOf("")
         private set
     var localCount: Int by mutableStateOf(0)
@@ -1250,6 +1263,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val canGoBack: Boolean get() = back.isNotEmpty()
 
     fun search(kw: String, type: Int = 1) {
+        // 进搜索页也要压栈（用户 m02762 第②点）：原来这里直接 `route = Route.Search`，
+        // 不经过 [go] 的压栈。于是「第一次进搜索页」有两种入口、两种结果 ——
+        // 从顶栏放大镜进来（go，压栈，能返回），从别处直接调 search() 进来
+        // （不压栈，回退栈还是空的）。后一种情况下按返回时 [canGoBack] 是 false，
+        // [com.netease.lite.ui.AppShell] 的 BackHandler 直接放行给系统，
+        // 系统就把 Activity 结束了 —— 用户看到的就是「在搜索页按返回，软件直接退出」。
+        // 这里补上压栈，并且只在「真的换页」时压，连续改 tab / 连续搜索不会堆一串自己。
+        if (route != Route.Search && route != Route.Startup) back.add(route)
         searchKeyword = kw
         route = Route.Search
         searchType = type
@@ -1794,6 +1815,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             downloadSongs.clear()
             return@launch
         }
+        // 已经取过的歌曲详情直接复用（用户 m02762 第④点）。
+        //
+        // 原来每进一次这一页都要按 id 重新问一遍服务端，哪怕一首都没变。用户
+        // 感知到的「加载到最后一下卡一下」就是这条路：网络几百毫秒里页面在转，
+        // 数据回来那一刻才把列表整块换上去 —— 中间那段等待加上替换时的重组，
+        // 合起来就是「卡」。有了缓存之后第二次进来几乎是瞬间出结果，
+        // 而且因为列表内容完全没变（见下面那个「顺序没变就别动列表」），
+        // Compose 连一次重组都不需要。
+        val cached = HashMap<Long, Song>(ids.size)
+        for (id in ids) detailCache[id]?.let { cached[id] = it }
+        if (cached.size == ids.size) {
+            // 排序规则与下面那条慢路径完全一致（时间账本优先，文件时间兜底）。
+            // `lastModifiedMap` 走的是 [LocalIndex] 里的内存缓存，这一遍几乎不花时间，
+            // 但仍然放 IO 上跑 —— 缓存没命中的那一两首还是要问 ContentResolver。
+            val times = downloadTimes()
+            val mtimes = withContext(Dispatchers.IO) { local.lastModifiedMap(ids) }
+            val ready = ids.map { cached.getValue(it) }.sortedWith(
+                compareByDescending<Song> { s -> times[s.id] ?: mtimes[s.id] ?: 0L }
+            )
+            withContext(Dispatchers.Main) {
+                if (downloadSongs.size != ready.size ||
+                    downloadSongs.indices.any { downloadSongs[it].id != ready[it].id }
+                ) {
+                    downloadSongs.clear(); downloadSongs.addAll(ready)
+                }
+            }
+            return@launch
+        }
         // quiet = true 走静默：不置全局 pageLoading。用户 m00932 第②点报的
         // 「所有界面都在加载」就是这里引起的 —— 本地放不出来回落到在线时，
         // LocalSource.onFallback 会调本函数重画「已下载音乐」，如果它顺手把
@@ -1801,8 +1850,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 都在转圈。回退只是个后台刷新，不该动整屏。
         page(quiet) {
             // songDetail 一次别塞太多 id：索引可能有几千首，分批取。
-            val out = ArrayList<Song>()
-            ids.chunked(200).forEach { out.addAll(Endpoints.songDetail(it)) }
+            //
+            // 整段搬到 Default 上跑（用户 m02762 第④点）：`Client.send` 只把 HTTP
+            // 收发切到 IO，**JSON 解析仍回到调用方的线程** —— 也就是主线程。
+            // 每批 200 首的 `parse` + `parseSongs` 要建几百个 Song 对象，而最后
+            // 一批的解析正好紧贴着「列表替换」那一下，用户看到的就是「加载到
+            // 最后一下卡一下」。搬到 Default 之后主线程只剩最后的赋值。
+            val out = withContext(Dispatchers.Default) {
+                val acc = ArrayList<Song>(ids.size)
+                ids.chunked(200).forEach { acc.addAll(Endpoints.songDetail(it)) }
+                acc
+            }
+            // 顺手写进缓存：下一次进这一页（或下载完一首回来）就不用再问一遍服务端。
+            for (s in out) detailCache[s.id] = s
             // 按下载时间从新到旧（m00001 第④点）。
             //
             // 时间来源有两级，缺一不可：
@@ -1817,15 +1877,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // 文件时间必须**先批量取完再排序**（用户 m02111 第④点）：原来写在
             // 比较器里 `local.lastModifiedOf(...)`，Comparator 每次比较都查一次
             // ContentResolver，n 首排序就是 O(n log n) 次 IPC，几百首就肉眼可见地卡。
+            //
+            // 而且这一批查询必须**挪到 IO 线程**（用户 m02762 第④点）：`page {}` 的
+            // block 跑在 viewModelScope 的 Main 上，`lastModifiedMap` 里每首歌都是一次
+            // `DocumentFile.lastModified()`（ContentProvider 跨进程调用）。上一轮只把
+            // 「O(n log n) 次」降成了「n 次」，次数少了但仍在主线程上串行执行 ——
+            // 网络那几百毫秒早就过去了，最后这一步几百次 IPC 堆在一起，用户看到的
+            // 就是「加载到最后一下卡一下」。切到 IO 之后主线程只做最后的赋值。
             val times = downloadTimes()
-            val mtimes = local.lastModifiedMap(out.map { it.id })
+            val mtimes = withContext(Dispatchers.IO) { local.lastModifiedMap(out.map { it.id }) }
             val sorted = out.sortedWith(
                 compareByDescending<Song> { s ->
                     times[s.id] ?: mtimes[s.id] ?: 0L
                 }
             )
             withContext(Dispatchers.Main) {
-                downloadSongs.clear(); downloadSongs.addAll(sorted)
+                // 顺序没变就**别动列表**（用户 m02762 第④点）。
+                // `downloadSongs` 是 mutableStateListOf，clear() + addAll() 会连着
+                // 触发两次全量快照失效：LazyColumn 丢掉所有已组合的 item 再重建一遍，
+                // 一屏十几个 SongRow（含封面、菜单、点击态）全部重新组合 —— 这就是
+                // 「最后一下卡一下」里最后那一跳。绝大多数刷新（回到这一页、下载完
+                // 一首）顺序其实完全没变，跳过即可。
+                if (downloadSongs.size != sorted.size ||
+                    downloadSongs.indices.any { downloadSongs[it].id != sorted[it].id }
+                ) {
+                    downloadSongs.clear(); downloadSongs.addAll(sorted)
+                }
             }
         }
     }
@@ -1924,6 +2001,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun forgetLocal() {
         local.forget()
         downloadSongs.clear()
+        // 详情缓存也跟着清：索引都空了，留着几千条 Song 只是白占内存，
+        // 而且下次扫描回来的可能是另一批歌（用户 m02762 第④点）。
+        detailCache.clear()
         localCount = 0
         localDir = ""
         // 索引清空之后「下载时间」也没有意义了，一起清掉 —— 否则下次下载同一首，
