@@ -497,10 +497,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         // 票据是同步写进 CookieJar 的，所以这里进首页时第一个请求就带着登录态。
+        // 先按「票据还在」进首页：自检是后台请求，慢网络下不该把人卡在白屏上。
         enterHomeIfPossible()
+        val token = prefs.cookie
         viewModelScope.launch {
             try {
                 val u = Endpoints.account()
+                // 自检飞在路上时用户可能已经退出登录或换了账号：这次结果作废，
+                // 否则会把刚登进来的人按旧票据的结论踢下去（桌面版同一处守卫）。
+                if (prefs.cookie != token) return@launch
                 if (u != null) {
                     me = u
                     loggedIn = true
@@ -510,16 +515,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // 已经签过的（signedToday）连请求都省掉。
                     if (autoCheckin && !u.signedToday) checkin()
                 } else {
-                    // Cookie 过期了：清掉，别让界面一直显示「已登录」但什么都拉不到。
-                    prefs.clearAccount()
-                    CookieJar.setCookieString("")
+                    // 服务端明确说这份票据没有账号了：清干净，退回登录页。
+                    expireSession()
                 }
             } catch (e: Exception) {
                 // 网络不好时**不**清 Cookie —— 下次有网还能用。
+                if (prefs.cookie != token) return@launch
                 me = prefs.uid.takeIf { it != 0L }?.let { User(id = it, nickname = "我") }
                 loggedIn = me != null
             }
         }
+    }
+
+    /**
+     * 把登录态彻底收回去，界面回到登录页。
+     *
+     * 只清票据还不够：`restoreAccount()` 早一步已经 `enterHomeIfPossible()` 把 route
+     * 挪到了「每日推荐」，而 `Shell` 判「显示登录页」的条件是
+     * `!loggedIn && route == Route.Startup` —— 不把路由退回去，用户看到的是一个
+     * 什么都拉不到的空白首页，而不是登录页。
+     */
+    private fun expireSession() {
+        prefs.clearAccount()
+        CookieJar.setCookieString("")
+        me = null
+        loggedIn = false
+        playlists.clear()
+        likedIds.clear()
+        likedSongs.clear()
+        back.clear()
+        route = Route.Startup
+        toast = "登录已过期，请重新登录"
     }
 
     /** 登录成功后调用：写票据、拉资料与歌单。 */

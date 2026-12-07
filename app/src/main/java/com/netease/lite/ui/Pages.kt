@@ -1727,15 +1727,15 @@ private fun AboutSettings(vm: AppViewModel) {
     // 仓库地址（用户 m05071 第③点）：点一下用浏览器打开。
     SettingRow(
         title = "GitHub 仓库",
-        sub = "github.com/Airisey/netease-lite-android",
+        sub = "github.com/MaiMai0812/netease-lite-android",
         checked = false,
-        onClick = { open("https://github.com/Airisey/netease-lite-android") },
+        onClick = { open("https://github.com/MaiMai0812/netease-lite-android") },
     )
     SettingRow(
         title = "电脑版",
-        sub = "github.com/Airisey/netease-lite",
+        sub = "github.com/MaiMai0812/netease-lite",
         checked = false,
-        onClick = { open("https://github.com/Airisey/netease-lite") },
+        onClick = { open("https://github.com/MaiMai0812/netease-lite") },
     )
     SettingRow(title = "恢复默认设置", sub = "皮肤与账号不受影响", checked = false, onClick = { vm.resetSettings() })
     Text(

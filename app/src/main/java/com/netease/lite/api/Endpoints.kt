@@ -151,9 +151,29 @@ object Endpoints {
 
     // ------------------------------------------------------------ 账号
 
-    /** 当前登录状态。未登录时 `profile` 为 null。 */
+    /**
+     * 当前登录状态。未登录（含票据过期）时返回 null。
+     *
+     * 与别处一律用 [Client.tryGet] 不同，这里**故意让异常抛出去** ——
+     * `tryGet` 会把断网 / 超时吞成 `{code:-1}`，于是「网络断了」和「账号过期了」
+     * 在返回值里长得一模一样（都是没有 profile）。启动自检拿这个结论去清登录态，
+     * 就等于一次地铁进隧道把账号踢下线。
+     *
+     * 只有服务端**明确**说这份票据没有账号时才算未登录：
+     *   - `code 200` + `profile: null`（实测过期就是这个形状，见桌面版 `endpoints.js`）
+     *   - `code 301`（另一种「未登录」写法）
+     * 其余情况（断网、超时、`-462` 风控、响应缺 `profile` 字段）一律抛，交给调用方
+     * 保留原状态。
+     */
     suspend fun account(): User? {
-        val j = Client.tryGet("/api/nuser/account/get")
+        val j = try {
+            Client.get("/api/nuser/account/get")
+        } catch (e: ApiException) {
+            if (e.code == 301) return null
+            throw e
+        }
+        // 缺字段是异常响应（不是「没登录」），别让缺字段冒充成过期。
+        if (!j.has("profile")) throw ApiException(-1, "账号接口返回异常", j)
         return parseUser(j.optJSONObject("profile"))
     }
 
