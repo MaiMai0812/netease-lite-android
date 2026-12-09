@@ -50,7 +50,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -1433,9 +1432,7 @@ fun LoginScreen(vm: AppViewModel) {
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose { WebDrive.detach() }
-    }
+    // 登录页通过 AndroidView.onRelease 释放它自己的 WebView。
 
     // 把官方登录卡片滚进视野：只在「刚亮出页面」时做一次。
     //
@@ -1513,14 +1510,13 @@ fun LoginScreen(vm: AppViewModel) {
         // / `ntes_utid` / `WM_NI`）只有真 WebView 跑页面才会生成（见 `api/WebBridge.kt`）。
         AndroidView(
             factory = { c -> WebBridge.create(c) },
+            onRelease = { wv -> WebBridge.detach(wv) },
             // 贴左上角、1dp 大小：不给它对齐会造成布局参与居中排版。
             modifier = Modifier
                 .size(1.dp)
                 .align(Alignment.TopStart),
         )
-        DisposableEffect(Unit) {
-            onDispose { WebBridge.detach() }
-        }
+        // AndroidView.onRelease 上方负责销毁这个隐藏网页会话。
 
         // 官方登录页（后台常驻，只有要人机验证时才亮出来）。
         //
@@ -1538,6 +1534,7 @@ fun LoginScreen(vm: AppViewModel) {
                     settings.setSupportZoom(true)
                 }
             },
+            onRelease = { wv -> WebDrive.detach(wv) },
             update = { wv ->
                 wv.isEnabled = webPageVisible
             },
@@ -2020,6 +2017,13 @@ private fun VerifyWebDialog(url: String, onClose: () -> Unit, onDone: () -> Unit
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
+                onRelease = { wv ->
+                    runCatching {
+                        wv.stopLoading()
+                        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+                        wv.destroy()
+                    }
+                },
             )
 
             if (state != 1) {

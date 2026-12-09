@@ -822,9 +822,9 @@ object WebDrive {
      */
     @SuppressLint("SetJavaScriptEnabled")
     fun create(context: Context): WebView {
-        view?.let { old -> runCatching { old.destroy() } }
-        view = null
+        detach()
         pageReady = false
+        topInstalled = false
 
         val wv = WebView(context.applicationContext).apply {
             settings.javaScriptEnabled = true
@@ -1160,10 +1160,14 @@ object WebDrive {
 })()
     """.trimIndent()
 
-    fun detach() {
-        val wv = view ?: return
-        view = null
-        pageReady = false
+    fun detach(expected: WebView? = null) {
+        val wv = expected ?: view ?: return
+        if (view === wv) {
+            view = null
+            pageReady = false
+            bridgeSupported = false
+            topInstalled = false
+        }
         main.post {
             runCatching {
                 wv.stopLoading()

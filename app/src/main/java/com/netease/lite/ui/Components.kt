@@ -226,6 +226,13 @@ fun Cover(
     modifier: Modifier = Modifier,
     crossfade: Boolean = true,
 ) {
+    val context = LocalContext.current
+    val request = remember(context, url, crossfade) {
+        ImageRequest.Builder(context)
+            .data(url)
+            .crossfade(crossfade)
+            .build()
+    }
     Box(
         modifier
             .size(size)
@@ -234,7 +241,7 @@ fun Cover(
     ) {
         if (!url.isNullOrEmpty()) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current).data(url).crossfade(crossfade).build(),
+                model = request,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

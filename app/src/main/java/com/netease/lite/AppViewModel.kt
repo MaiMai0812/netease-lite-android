@@ -388,6 +388,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     var scanProgress: ScanProgress? by mutableStateOf(null)
         private set
+    private var scanGeneration = 0L
 
     /**
      * 同时进行中的 [page] 层数。
@@ -1839,8 +1840,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val ids = local.ids().toList()
         if (ids.isEmpty()) {
             downloadSongs.clear()
+            detailCache.clear()
             return@launch
         }
+        // The index is authoritative: discard stale detail entries while retaining all
+        // entries for indexed songs so reopening this page remains an in-memory hit.
+        detailCache.keys.retainAll(ids.toSet())
         // 已经取过的歌曲详情直接复用（用户 m02762 第④点）。
         //
         // 原来每进一次这一页都要按 id 重新问一遍服务端，哪怕一首都没变。用户
@@ -1974,21 +1979,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * （本地几十毫秒的事），也不能让用户明明有文件却说没找到。
      */
     fun scanLocal(treeUri: android.net.Uri) = viewModelScope.launch {
-        prefs.localTreeUri = treeUri.toString()
+        val generation = ++scanGeneration
         val dict = knownSongs()
         // 不套 page()：骨架屏会把整页盖住，进度浮层就看不见了（m00001 第②点）。
         scanProgress = ScanProgress(title = "正在扫描本地文件", file = "正在准备…")
         val r = try {
-            local.scan(treeUri, dict) { tick -> publishScan(tick) }
+            local.scan(treeUri, dict) { tick -> publishScan(generation, tick) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            toast = "扫描失败：${e.message ?: e.javaClass.simpleName}"
+            if (generation == scanGeneration) toast = "扫描失败：${e.message ?: e.javaClass.simpleName}"
             null
         } finally {
-            scanProgress = null
+            if (generation == scanGeneration) scanProgress = null
         }
-        if (r == null) return@launch
+        if (generation != scanGeneration || r == null || !r.applied) return@launch
         toast = if (r.matched == 0) {
             "扫了 ${r.scanned} 个文件，没有匹配上；字典里只有 ${dict.size} 首，先把相关的歌单/搜索页打开一次再扫描"
         } else {
@@ -2004,8 +2009,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 跨线程直接赋值会让快照系统收到乱序写入（进度条偶尔往回跳）。这里投到主线程，
      * 并且**只接受前进**的进度：文件系统返回顺序不保证，但进度条倒退一定是错的。
      */
-    private fun publishScan(tick: LocalIndex.ScanTick) {
+    private fun publishScan(generation: Long, tick: LocalIndex.ScanTick) {
         viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (generation != scanGeneration) return@launch
             val cur = scanProgress ?: return@launch
             val pct = tick.percent.coerceIn(cur.percent, 100)
             scanProgress = cur.copy(percent = pct, file = tick.file, detail = tick.detail)
@@ -2025,6 +2031,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun forgetLocal() {
+        ++scanGeneration
+        scanProgress = null
         local.forget()
         downloadSongs.clear()
         // 详情缓存也跟着清：索引都空了，留着几千条 Song 只是白占内存，

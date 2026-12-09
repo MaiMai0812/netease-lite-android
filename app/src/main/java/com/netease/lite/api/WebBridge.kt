@@ -66,10 +66,7 @@ object WebBridge {
      */
     @SuppressLint("SetJavaScriptEnabled")
     fun create(context: android.content.Context): WebView {
-        view?.let { old ->
-            runCatching { old.destroy() }
-            view = null
-        }
+        detach()
         ready = false
 
         val wv = WebView(context.applicationContext).apply {
@@ -95,10 +92,12 @@ object WebBridge {
     }
 
     /** 登录页离开时摘掉（cookie 已经落在 CookieManager 里，不会丢）。 */
-    fun detach() {
-        val wv = view ?: return
-        view = null
-        ready = false
+    fun detach(expected: WebView? = null) {
+        val wv = expected ?: view ?: return
+        if (view === wv) {
+            view = null
+            ready = false
+        }
         main.post {
             runCatching {
                 wv.stopLoading()

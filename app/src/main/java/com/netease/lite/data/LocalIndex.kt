@@ -44,34 +44,27 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
      */
     data class Entry(val uri: String, val quality: String)
 
-    /** songId -> [Entry]。 */
-    private val map = LinkedHashMap<Long, Entry>()
+    // 状态容器统一保护索引和 mtime；SAF、ContentResolver 及 JSON 编码在锁外。
+    private val state = LocalIndexState<Entry>(
+        uriOf = { it.uri },
+        scannedEntry = { uri, previous -> Entry(uri, previous?.quality ?: "") },
+    )
 
-    /**
-     * `content://` 地址 -> 文件修改时间（毫秒）的内存缓存。
-     *
-     * 只给「已下载音乐」排序用。文件一旦被删/被换，[forget]/[remove]/[adopt] 会清掉
-     * 对应项（见 [save]），所以缓存不会长期说谎；真要说谎也只是排序位置差一点，
-     * 不影响播放和下载。
-     */
-    private val mtimeCache = HashMap<String, Long>()
-
-    /** 扫过的目录（树 URI），用于界面上显示「来自 …」。 */
-    var dirs: List<String> = emptyList()
-        private set
+    /** 扫过的目录（树 URI）的快照，用于界面上显示「来自 …」。 */
+    val dirs: List<String> get() = state.dirs
 
     init { load() }
 
-    val count: Int get() = map.size
+    val count: Int get() = state.count
 
-    fun has(id: Long): Boolean = map.containsKey(id)
+    fun has(id: Long): Boolean = state.has(id)
 
-    fun uriOf(id: Long): String? = map[id]?.uri
+    fun uriOf(id: Long): String? = state.entry(id)?.uri
 
     /** 这份本地文件是什么音质；空串表示不知道（扫描进来的文件）。 */
-    fun qualityOf(id: Long): String? = map[id]?.quality
+    fun qualityOf(id: Long): String? = state.entry(id)?.quality
 
-    fun ids(): Set<Long> = map.keys.toSet()
+    fun ids(): Set<Long> = state.ids()
 
     /**
      * 本地这份够不够 [want] 这一档，够就用它、不去下载。
@@ -83,17 +76,14 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
      * [quality] 为空串（扫描来的文件）时一律算够用，理由见 [Entry.quality]。
      */
     fun satisfies(id: Long, want: String): Boolean {
-        val e = map[id] ?: return false
+        val e = state.entry(id) ?: return false
         if (e.quality.isEmpty() || want.isEmpty()) return true
         return rank(e.quality) >= rank(want)
     }
 
-    /** 文件被删/被移走时剔除。SAF 每次都要查一次存在的，所以这里只做一次批量。 */
+    /** 文件被删/被移走时剔除；慢存在查询在锁外，提交时确认仍是被检查的记录。 */
     fun prune() {
-        val dead = map.filter { (_, e) -> !exists(e.uri) }.keys
-        if (dead.isEmpty()) return
-        for (id in dead) map.remove(id)
-        save()
+        if (state.prune(::exists)) save()
     }
 
     /**
@@ -121,17 +111,10 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
      *
      * 拿不到（老 ROM 不支持、URI 失效）就回 0，调用方自己决定怎么排。
      */
-    fun lastModifiedOf(uri: String): Long = try {
-        mtimeCache[uri] ?: run {
-            val t = DocumentFile.fromSingleUri(context, Uri.parse(uri))?.lastModified() ?: 0L
-            // 0 也缓存：取不到（URI 失效、老 ROM）时每次都去查一遍是白烧 IO，
-            // 而这一页每次进入都会重算排序，几千首就是几千次 ContentResolver 查询。
-            mtimeCache[uri] = t
-            t
-        }
-    } catch (e: Exception) {
-        0L
-    }
+    fun lastModifiedOf(uri: String): Long = state.lastModifiedOf(uri, ::queryLastModified)
+
+    private fun queryLastModified(uri: String): Long =
+        DocumentFile.fromSingleUri(context, Uri.parse(uri))?.lastModified() ?: 0L
 
     /**
      * 批量取修改时间，**一次算完**。
@@ -144,25 +127,16 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
      * 已经是 IO 线程调用方（[com.netease.lite.AppViewModel.loadDownloads] 在
      * `withContext(Dispatchers.IO)` 里调它），内部不再切线程。
      */
-    fun lastModifiedMap(ids: Collection<Long>): Map<Long, Long> {
-        val out = HashMap<Long, Long>(ids.size)
-        for (id in ids) {
-            val uri = map[id]?.uri ?: continue
-            out[id] = lastModifiedOf(uri)
-        }
-        return out
-    }
+    fun lastModifiedMap(ids: Collection<Long>): Map<Long, Long> =
+        state.lastModifiedMap(ids, ::queryLastModified)
 
     fun forget() {
-        map.clear()
-        mtimeCache.clear()
-        dirs = emptyList()
-        prefs.localTreeUri = ""
+        state.forget()
         save()
     }
 
     fun remove(id: Long) {
-        if (map.remove(id) != null) save()
+        if (state.remove(id)) save()
     }
 
     /**
@@ -173,9 +147,7 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
      * 里看不到」。
      */
     fun adopt(id: Long, uri: String, quality: String = "") {
-        map[id] = Entry(uri, quality)
-        // 新文件刚写盘，缓存里若有同一 id 的旧时间就是错的，清掉让它重新读一次。
-        uriOf(id)?.let { mtimeCache.remove(it) }
+        state.adopt(id, Entry(uri, quality))
         save()
     }
 
@@ -197,7 +169,22 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
         treeUri: Uri,
         songs: List<Song>,
         onTick: ((ScanTick) -> Unit)? = null,
-    ): ScanResult = withContext(Dispatchers.IO) {
+    ): ScanResult {
+        // IO 排队前就登记这次扫描，让后续的清空索引也能撤销尚未开始读盘的扫描。
+        val scan = state.beginScan(treeUri.toString())
+        try {
+            return withContext(Dispatchers.IO) { scanTree(treeUri, songs, scan, onTick) }
+        } finally {
+            state.cancelScan(scan)
+        }
+    }
+
+    private fun scanTree(
+        treeUri: Uri,
+        songs: List<Song>,
+        scan: LocalIndexState.ScanToken,
+        onTick: ((ScanTick) -> Unit)?,
+    ): ScanResult {
         // SAF 的树权限默认只在本次进程有效；不 take 一次，重启后 fromTreeUri 还能
         // 拿到树，listFiles() 却返回空 —— 表现就是「扫了 0 个文件」，用户以为匹配坏了。
         runCatching {
@@ -206,8 +193,7 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
                 android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
             )
         }
-        val root = DocumentFile.fromTreeUri(context, treeUri)
-            ?: return@withContext ScanResult(0, 0)
+        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return ScanResult(0, 0)
         val byKey = buildIndex(songs)
         val byTag = buildTagIndex(songs)
         val hit = LinkedHashMap<Long, String>()
@@ -244,28 +230,17 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
             if (id != null && id !in hit) hit[id] = f.uri.toString()
             // 每 4 个文件报一次：太密会把主线程刷爆，太疏进度条会一跳一大截。
             if (i % 4 == 0 || i == total - 1) {
-                val pct = if (total > 0) 5 + ((i + 1) * 90 / total) else 95
+                val pct = 5 + ((i + 1) * 90 / total)
                 onTick?.invoke(ScanTick(pct, name, "已扫描 ${i + 1} / $total 个文件"))
             }
         }
 
-        // 重扫同一棵树时，把上次从这棵树里认出来、这次没能严格对上的条目剔掉。
-        // 少了这一步，旧版宽松匹配留下的错误对应会一直粘在索引里，「串歌」就修不干净。
-        // 下载登记（[adopt]）的条目落在 `Music/网易云音乐 Lite/`，不在用户选的树里，
-        // 除非用户恰好选了 `Music` —— 而下载文件名本来就是「歌手 - 歌名」，照样能对上。
-        val prefix = "$treeUri/"
-        for (id in map.filter { (id, e) -> id !in hit && e.uri.startsWith(prefix) }.keys) {
-            map.remove(id)
-        }
-        // 扫描来的文件不记音质（[Entry.quality] 空串 = 不知道）。已经由下载登记过
-        // 的条目保留原来的档位 —— 重扫一遍不该把「这是无损」这条信息抹掉。
-        val keep = hit.keys.mapNotNull { id -> map[id]?.let { id to it.quality } }.toMap()
-        for ((id, uri) in hit) map[id] = Entry(uri, keep[id] ?: "")
-        if (treeUri.toString() !in dirs) dirs = dirs + treeUri.toString()
-        prefs.localTreeUri = treeUri.toString()
+        // 锁内一次合并：清除同树未匹配条目，保留下载档位及有效 mtime。
+        // 扫描期间的 adopt/remove/prune 优先；forget 会使整个扫描令牌失效。
+        if (!state.finishScan(scan, hit)) return ScanResult(files, 0, applied = false)
         save()
         onTick?.invoke(ScanTick(100, "", "扫描完成，匹配到 ${hit.size} 首"))
-        ScanResult(files, hit.size)
+        return ScanResult(files, hit.size)
     }
 
     private fun buildIndex(songs: List<Song>): Map<String, Long> {
@@ -425,6 +400,7 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
 
     private fun load() {
         val raw = prefs.localIndex
+        val loaded = LinkedHashMap<Long, Entry>()
         try {
             val o = JSONObject(raw)
             for (k in o.keys()) {
@@ -435,28 +411,34 @@ class LocalIndex(private val context: Context, private val prefs: Prefs) {
                 val v = o.opt(k)
                 if (v is JSONObject) {
                     val uri = v.optString("u")
-                    if (uri.isNotEmpty()) map[id] = Entry(uri, v.optString("q"))
+                    if (uri.isNotEmpty()) loaded[id] = Entry(uri, v.optString("q"))
                 } else {
                     val uri = o.optString(k)
-                    if (uri.isNotEmpty()) map[id] = Entry(uri, "")
+                    if (uri.isNotEmpty()) loaded[id] = Entry(uri, "")
                 }
             }
         } catch (e: Exception) {
             // 存坏了就当空的重来，不要因为一份索引让应用起不来。
-            map.clear()
+            loaded.clear()
         }
-        dirs = prefs.localTreeUri.takeIf { it.isNotEmpty() }?.let { listOf(it) } ?: emptyList()
+        state.restore(loaded, prefs.localTreeUri)
     }
 
-    private fun save() {
-        val o = JSONObject()
-        for ((k, e) in map) {
-            o.put(k.toString(), JSONObject().put("u", e.uri).put("q", e.quality))
-        }
-        prefs.localIndex = o.toString()
-    }
+    private fun save() = state.save(
+        encode = { snapshot ->
+            val o = JSONObject()
+            for ((k, e) in snapshot.entries) {
+                o.put(k.toString(), JSONObject().put("u", e.uri).put("q", e.quality))
+            }
+            o.toString()
+        },
+        persist = { json, treeUri ->
+            prefs.localIndex = json
+            prefs.localTreeUri = treeUri
+        },
+    )
 
-    data class ScanResult(val scanned: Int, val matched: Int)
+    data class ScanResult(val scanned: Int, val matched: Int, val applied: Boolean = true)
 
     /**
      * 扫描进度的一次快照（m00001 第②点）。

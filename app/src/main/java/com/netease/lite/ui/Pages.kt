@@ -1969,7 +1969,14 @@ private fun PlaylistHero(
     onMulti: (() -> Unit)?,
 ) {
     val s = skin
+    val context = LocalContext.current
     val bg = songs.firstOrNull()?.cover?.takeIf { it.isNotEmpty() } ?: pl?.cover.orEmpty()
+    val heroImageRequest = remember(context, bg) {
+        ImageRequest.Builder(context)
+            .data(bg)
+            .crossfade(true)
+            .build()
+    }
     Column {
         Box(
             Modifier
@@ -1978,10 +1985,7 @@ private fun PlaylistHero(
         ) {
             if (bg.isNotEmpty()) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(bg)
-                        .crossfade(true)
-                        .build(),
+                    model = heroImageRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
