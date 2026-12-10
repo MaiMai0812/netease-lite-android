@@ -3,13 +3,14 @@ package com.netease.lite.api
 import com.netease.lite.model.SongUrl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * 会员曲目换源（1.2.0）。
+ * 会员曲目换源（1.2.0，1.2.4 起改为多源）。
  *
  * ## 这个模块解决的问题
  *
@@ -31,37 +32,77 @@ import java.net.URL
  *
  * 也就是说：**这是换源，不是解密**。歌还是那首歌，但音频字节来自第三方。
  *
- * ## 为什么只保留了一条源
+ * ## 为什么改成多源（1.2.4）
  *
- * 原项目的源列表是 kugou / kuwo / migu / bilibili / ytdlp / qq / joox…
- * 2026-11 逐条实测：
+ * 1.2.0～1.2.3 只有一条源（`music-api.gdstudio.xyz`）。2026-12-10 实测这条源
+ * 整体挂掉：站点根 `https://music.gdstudio.xyz/` 还是 200，但 API 子域对任何
+ * 请求都回 **HTTP 521**（Cloudflare「Web server is down」，响应体是
+ * `error code: 521` 纯文本）。[querySource] 在状态码校验处返回 null，
+ * [findReplacement] 返回 null，[maybeReplace] 原样退回网易的 `fee:1` 空 URL
+ * 结果 —— 用户看到的就是「点了会员曲还是提示需要会员或付费」，而设置里那个
+ * 开关明明是开的。电脑端 `electron/api/unblock.js` 是同一份逻辑、同一个域名，
+ * 所以两端同时坏。
  *
- *  - kugou     搜索正常，tracker 只回 `{"status":2}`，三个 hash 全不给 url —— 失效
- *  - migu      搜索接口回 HTML 而不是 JSON —— 失效
- *  - bilibili  搜索 `code=0` 但 `result` 为空 —— 失效
- *  - qq        `SearchCgiService` 回 2001，`client_search_cp` 回 400 —— 失效
- *  - kuwo      能出直链，但**只搜得到伴奏 / 片段 / 翻唱**（周杰伦、陈奕迅的正版
- *              全被版权过滤），拿它当主力等于给用户放错歌 —— 不可用
+ * 现在的做法是**列表 + 逐条降级**，任何一条挂了自动换下一条：
  *
- * 唯一还稳的是原项目里那个叫 `pyncmd` 的兜底源（music-api.gdstudio.xyz）。
- * 它按网易 songId 直接换，不需要「搜歌名再比对时长」，天然避开匹配错歌，
- * 实测能拿到完整 FLAC（36 MB / 71 MB 的全曲，不是片段）。
+ *  ① gdstudio（原始 pyncmd 源）—— 按 songId 直接换，能给无损 FLAC，走 JSON。
+ *    目前 521，保留在列表里是因为公益接口常会自己恢复；恢复后它仍是最好
+ *    的那条（不需要搜歌名比对，天然避开放错歌）。
+ *  ②③ Meting 兼容接口（injiahow / qijieya）—— 也是按网易 songId 换，
+ *    `type=url` 直接 302 到网易 CDN 的 mp3 直链。同样不需要搜歌名，
+ *    不存在「匹配到翻唱」的风险。
+ *
+ * ## 为什么不能「谁先回用谁」
+ *
+ * 不同源对同一首 `fee=1` 曲目给的**完整度不一样**。2026-12-10 实测同一首
+ * （id 2074462291，约 3 分 40 秒）：
+ *
+ *  - `api.qijieya.cn` → `Content-Range: bytes 0-8191/9565040`（9.5 MB，整首）
+ *  - `api.injahow.cn` → `Content-Range: bytes 0-8191/481115`（481 KB，只有 30 秒）
+ *
+ * 481 KB 那条就是试听片段。谁先回就先信谁的话，用户会听到 30 秒然后以为软件
+ * 坏了 —— 这比「换源失败」糟得多。所以同一档位把所有源都问一遍，取体积最大的
+ * 那条；只有大到明显不可能是片段时才提前收工，省掉剩下的探测。
  *
  * ## 诚实说明
  *
- * 这条源是第三方公益接口，随时可能挂或改协议。所以整条链路是**尽力而为**：
- * 拿不到就原样返回网易的失败结果，绝不编一个 url 出来。
+ * 这几条都是第三方公益接口，随时可能挂或改协议。所以整条链路是**尽力而为**：
+ * 拿不到就原样返回网易的失败结果，绝不编一个 url 出来。打开开关不会让「本来
+ * 能放的歌」变差，只会让「本来放不了的歌」多几次机会。
  */
 object Unblock {
 
-    private const val GD_BASE = "https://music-api.gdstudio.xyz/api.php"
+    /** 每个音源一条。`kind` 决定怎么解析响应，见 [querySource]。 */
+    private data class Source(
+        /** 诊断与提示用的稳定标识，也是 [SongUrl.src] 之外的 `unblockSource`。 */
+        val id: String,
+        /** 'json' = gdstudio；'meting' = Meting 兼容接口（302 / 200+JSON）。 */
+        val kind: String,
+        val build: (id: Long, br: String) -> String,
+    )
+
+    private val SOURCES: List<Source> = listOf(
+        Source(
+            id = "gdstudio",
+            kind = "json",
+        ) { id, br -> "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$id&br=$br" },
+        Source(
+            id = "injiahow",
+            // Meting 的 302 后面是音频本体，绝不能跟随
+            kind = "meting",
+        ) { id, _ -> "https://api.injahow.cn/meting/?server=netease&type=url&id=$id" },
+        Source(
+            id = "qijieya",
+            kind = "meting",
+        ) { id, _ -> "https://api.qijieya.cn/meting/?server=netease&type=url&id=$id" },
+    )
 
     /**
      * 每个音质档位依次尝试的换源码率，数字是接口自己的 `br` 单位（kbps）。
      *
-     * 说明：查的时候传 `999` 表示「要无损」，回来的时候 `br` 是实际码率
-     * （1702 这种 = 1702kbps 的 FLAC）。所以「要什么档」和「拿到什么档」
-     * 是两回事，返回结果的 `level` 以实际容器为准。
+     * 只有 gdstudio 认这个参数；Meting 那两条不看 `br`，它们由服务端决定给什么
+     * 码率，所以对它们来说这份列表只是「试几次」—— 实际第一次就会返回结果，
+     * 拿到的容器与码率仍以 [probeSource] 实测为准。
      */
     private val BR_FOR_QUALITY: Map<String, List<String>> = mapOf(
         "standard" to listOf("320", "128"),
@@ -71,6 +112,15 @@ object Unblock {
     )
 
     private const val TIMEOUT_MS = 12_000
+
+    /** 「这个体积一看就是整首」的门槛（字节）。见类注释里 481 KB / 9.5 MB 的实测。 */
+    private const val FULL_ENOUGH_BYTES = 4L * 1024 * 1024
+
+    /** 一条直链至少要有这么大才考虑采用（低于这条线基本是片段或被截断）。 */
+    private const val MIN_ACCEPT_BYTES = (1.2 * 1024 * 1024).toLong()
+
+    /** 源之间体积差超过这个倍数，就认定大的是整首、小的是片段。 */
+    private const val SIZE_RATIO = 1.2
 
     /**
      * 换源总闸。由 [Prefs] 里的设置驱动；关掉时 [Endpoints.songUrlV1] /
@@ -118,24 +168,61 @@ object Unblock {
      *
      * 调用方传进来的应该是**已经失败**的网易结果；这里只负责「再试一次别的路」。
      * 返回 null = 没能换源，调用方原样返回网易的结果。
+     *
+     * 顺序是「档位优先、源次之」：先拿最高档把每条源都问一遍，再降一档重来。
+     * 这样能尽量给出无损而不是一上来就 320k。
      */
     suspend fun findReplacement(id: Long, quality: String): SongUrl? = withContext(Dispatchers.IO) {
         lastError = ""
         val order = BR_FOR_QUALITY[quality] ?: BR_FOR_QUALITY.getValue("exhigh")
+        val wantType = if (quality == "lossless") "flac" else null
+
         for (br in order) {
-            val got = querySource(id, br) ?: continue
-            val probed = probeSource(got) ?: continue
+            // 这一档把所有源都问一遍，最后挑体积最大的那条 —— 先回不代表更完整。
+            val probed = ArrayList<Probed>()
+            for (source in SOURCES) {
+                val got = querySource(source, id, br) ?: continue
+                val p = probeSource(got, wantType) ?: continue
+                probed.add(p)
+                // 已经拿到一个明显是整首的体积，就没必要再问剩下的源了 ——
+                // 每条源都要多花一次网络往返，播放是等着的。
+                if (p.size >= FULL_ENOUGH_BYTES) break
+            }
+            if (probed.isEmpty()) continue
+
+            // 体积最大的那条。次要判据是容器（要无损时优先 flac，其余 mp3 更稳）。
+            val best = probed.sortedWith { a, b ->
+                val ratio = b.size.toDouble() / maxOf(a.size, 1L)
+                when {
+                    ratio > SIZE_RATIO || 1 / ratio > SIZE_RATIO -> (b.size - a.size).toInt()
+                    wantType != null && a.type == wantType && b.type != wantType -> -1
+                    wantType != null && b.type == wantType && a.type != wantType -> 1
+                    else -> (b.size - a.size).toInt()
+                }
+            }.first()
+
+            // 连最大那条都小得可疑：宁可报「没换成」，也不要给用户放一段 30 秒的
+            // 试听却让他以为下好了整首。下一档还会再试一次（低码率体积更小，
+            // 所以这里只在「高码率也算不出整首」时才真正落到失败）。
+            if (best.size < MIN_ACCEPT_BYTES) {
+                if (br == order.last()) {
+                    if (lastError.isEmpty()) lastError = "换源只拿到 ${best.size / 1024} KB 的片段，不是整首"
+                    return@withContext null
+                }
+                continue
+            }
+
             lastError = ""
             return@withContext SongUrl(
                 id = id,
-                url = probed.url,
-                br = got.br,
-                size = probed.size,
+                url = best.url,
+                br = best.br,
+                size = best.size,
                 // 直链变了，网易那个 md5 就作废了 —— 留着会让下载去校验一个对不上的值
                 md5 = null,
                 // 容器以实际字节为准（probeSource 验过魔数）
-                type = probed.type,
-                level = if (probed.type == "flac") "lossless" else "exhigh",
+                type = best.type,
+                level = if (best.type == "flac") "lossless" else "exhigh",
                 fee = 0,
                 trial = false,
                 playable = true,
@@ -150,43 +237,109 @@ object Unblock {
         null
     }
 
-    /** 一次换源请求的中间结果。 */
-    private data class Raw(val url: String, val br: Int, val size: Long)
-    private data class Probed(val url: String, val size: Long, val type: String?)
+    /** 一次换源请求的中间结果。`source` 只用于诊断。 */
+    private data class Raw(val url: String, val br: Int, val size: Long, val source: String)
+
+    /** 探测过的直链。`type` 是从魔数认出来的真实容器。 */
+    private data class Probed(
+        val url: String,
+        val br: Int,
+        val size: Long,
+        val type: String,
+        val source: String,
+        /** 想要 flac 却拿到 mp3 之类的降档标记。 */
+        val downgraded: Boolean,
+    )
 
     /**
-     * 问一次换源接口，返回 `{url, br, size}` 或 null。
+     * 问一条源要直链，返回 `{url, br, size}` 或 null。
      *
      * 任何异常都吞成 null —— 换源是可选增强，它挂了不能让播放主链路跟着抛。
-     * 失败原因写进 [lastError]，不然排查时完全没有线索。
+     * 失败原因写进 [lastError]，不然排查时完全没有线索；但**多条源都失败时只
+     * 保留最后一条的原因**，因为前一条挂了通常就是「这条源不行」，真正该看的
+     * 是全都试完之后的状态。
      */
-    private fun querySource(id: Long, wantBr: String): Raw? {
-        val url = "$GD_BASE?types=url&source=netease&id=$id&br=$wantBr"
-        val body = getText(url)
-        if (body == null) {
-            lastError = "换源接口连不上（网络或 TLS 失败）"
+    private fun querySource(source: Source, songId: Long, wantBr: String): Raw? {
+        val url = source.build(songId, wantBr)
+        // Meting 的 302 指向音频本体：跟随就等于把整首 mp3 拉下来
+        val follow = source.kind != "meting"
+        val res = httpGet(url, follow = follow)
+        if (res == null) {
+            lastError = "${source.id} 连不上（网络或 TLS 失败）"
             return null
         }
-        val j = try {
-            JSONObject(body)
+        // gdstudio 用 521/502 表示「后端挂了」；Meting 那两条用 5xx 表示同类问题。
+        // 只要不是 2xx/3xx 就直接判这条源没戏，交给下一条。
+        if (res.code !in 200..399) {
+            lastError = "${source.id} 返回 HTTP ${res.code}"
+            return null
+        }
+
+        val link = pickUrl(res)
+        if (link.isEmpty()) {
+            lastError = "${source.id} 没有给出直链"
+            return null
+        }
+
+        // gdstudio 会带 `br` / `size`；Meting 不带，先记 0，最后由 probeSource 实测兜底。
+        var br = 0
+        var size = 0L
+        val text = try {
+            String(res.head, Charsets.UTF_8).trim()
         } catch (_: Throwable) {
-            // 这里正是实测踩过的坑：服务器回了 gzip 字节，不是 JSON。
-            val hex = body.take(24).toByteArray().joinToString(" ") { String.format("%02x", it) }
-            lastError = "换源接口返回的不是 JSON（前 24 字节: $hex）"
-            return null
+            ""
         }
-        val link = j.optString("url")
-        if (!link.startsWith("http")) {
-            lastError = "换源接口没有这首的音源"
-            return null
+        if (text.startsWith("{")) {
+            try {
+                val j = JSONObject(text)
+                br = j.optInt("br", 0)
+                size = j.optLong("size", 0L)
+            } catch (_: Throwable) {
+                // 保持 0：Meting 有些部署会回 200 + 纯文本 url，不是 JSON
+            }
         }
-        val brj = j.optInt("br", 0)
-        // 接口在「它也没有这首」时会回 url 为空 / br 为 0，上面已经挡掉。
-        if (brj <= 0) {
-            lastError = "换源接口回了空码率"
-            return null
+        return Raw(link, br, size, source.id)
+    }
+
+    /**
+     * 从一个响应里挑出音频直链。
+     *
+     * 三种形态都要认（实测都出现过）：
+     *  - 302：`Location` 就是直链（Meting 的 `type=url` 标准行为）
+     *  - 200 + JSON：`{"url": "..."}` 或 `[{"url": "..."}]`（Meting 某些部署）
+     *  - 200 + 纯文本：整个 body 就是直链
+     *
+     * 只认 `http(s)://` 开头的东西，避免把错误页 / HTML 当成直链塞给播放器。
+     */
+    private fun pickUrl(res: HttpResult): String {
+        val loc = res.location.trim()
+        if (loc.startsWith("http://") || loc.startsWith("https://")) return loc
+
+        val text = try {
+            String(res.head, Charsets.UTF_8).trim()
+        } catch (_: Throwable) {
+            ""
         }
-        return Raw(link, brj, j.optLong("size", 0L))
+        if (text.isEmpty()) return ""
+
+        // JSON 形态
+        if (text.startsWith("{") || text.startsWith("[")) {
+            val candidate = try {
+                when (val node = if (text.startsWith("{")) JSONObject(text) else JSONArray(text)) {
+                    is JSONObject -> node.optString("url")
+                    is JSONArray -> if (node.length() > 0) node.optJSONObject(0)?.optString("url") ?: "" else ""
+                    else -> ""
+                }
+            } catch (_: Throwable) {
+                ""
+            }
+            if (candidate.startsWith("http://") || candidate.startsWith("https://")) return candidate
+            return ""
+        }
+
+        // 纯文本形态：整个 body 就是一条 url。HTML 错误页会被下面的前缀判断挡掉。
+        if (text.startsWith("http://") || text.startsWith("https://")) return text
+        return ""
     }
 
     /**
@@ -199,23 +352,23 @@ object Unblock {
      * 不探的代价：把一个打不开的 url 交回播放器，用户看到的报错是「播放失败」
      * 而不是「换源没换成」，排查时会往错的方向找。
      */
-    private fun probeSource(raw: Raw): Probed? {
-        val res = httpGet(raw.url, range = "bytes=0-8191")
+    private fun probeSource(raw: Raw, wantType: String?): Probed? {
+        // 直链不需要跟随重定向：真跟随就等于把整首下载一遍
+        val res = httpGet(raw.url, range = "bytes=0-8191", follow = false)
         if (res == null) {
-            lastError = "换源直链探测失败（连不上）"
+            lastError = "${raw.source} 的直链探测连不上"
             return null
         }
         if (res.code != 200 && res.code != 206) {
-            lastError = "换源直链探测返回 HTTP ${res.code}"
+            lastError = "${raw.source} 的直链探测返回 HTTP ${res.code}"
             return null
         }
 
-        val total = res.contentRange.substringAfterLast('/', "")
-            .toLongOrNull()
+        val total = res.contentRange.substringAfterLast('/', "").toLongOrNull()
             ?: res.contentLength.takeIf { it > 0 }
             ?: raw.size
         if (total <= 0) {
-            lastError = "换源直链拿不到文件长度"
+            lastError = "${raw.source} 的直链拿不到文件长度"
             return null
         }
 
@@ -234,21 +387,37 @@ object Unblock {
             isMp3 -> "mp3"
             else -> {
                 val hex = head.take(8).joinToString(" ") { String.format("%02x", it) }
-                lastError = "换源的音频格式认不出来（前 8 字节: $hex）"
+                lastError = "${raw.source} 的音频格式认不出来（前 8 字节: $hex）"
                 return null
             }
         }
-        return Probed(raw.url, total, type)
+        val br = if (raw.br > 0) raw.br else if (type == "flac") 999 else 320
+        return Probed(
+            url = raw.url,
+            br = br,
+            size = total,
+            type = type,
+            source = raw.source,
+            downgraded = wantType != null && wantType != type,
+        )
     }
 
     private class HttpResult(
         val code: Int,
+        /** 最多前 8 KB 的响应体（已经解过 gzip）。 */
         val head: ByteArray,
+        val location: String,
         val contentRange: String,
         val contentLength: Long,
     )
 
-    private fun httpGet(url: String, range: String? = null): HttpResult? {
+    /**
+     * 发一次 GET。
+     *
+     * @param follow 是否跟随 3xx。Meting 的 302 后面是音频本体，**不能**跟随；
+     *   探测直链时同理。只有 gdstudio 的 JSON 接口需要跟（它偶尔跳到别的域名）。
+     */
+    private fun httpGet(url: String, range: String? = null, follow: Boolean = true): HttpResult? {
         var conn: HttpURLConnection? = null
         return try {
             var current = url
@@ -259,19 +428,18 @@ object Unblock {
                     connectTimeout = TIMEOUT_MS
                     readTimeout = TIMEOUT_MS
                     instanceFollowRedirects = false
-                    setRequestProperty("user-agent", "netease-lite-android/1.2.0")
+                    setRequestProperty("user-agent", "netease-lite-android/1.2.4")
                     setRequestProperty("accept", "application/json, audio/*;q=0.8, */*;q=0.5")
                     /**
                      * ⚠️ `identity` 必须**无条件**发，不能只在 Range 请求里发。
                      *
-                     * 换源走的是 Cloudflare（`music-api.gdstudio.xyz`），它会看
-                     * `Accept-Encoding` 决定要不要压。不显式声明时，Android 的
-                     * HttpURLConnection 会自己补一个 `gzip`，然后**不一定**帮我们
-                     * 解压 —— 实测（2026-11）拿回来的就是 205 字节的
+                     * 换源走的是 Cloudflare（`music-api.gdstudio.xyz` 与两条 Meting
+                     * 源都在它后面），它会看 `Accept-Encoding` 决定要不要压。不显式
+                     * 声明时，Android 的 HttpURLConnection 会自己补一个 `gzip`，然后
+                     * **不一定**帮我们解压 —— 实测（2026-11）拿回来的就是 205 字节的
                      * `1f 8b 08 00 ...` 原始 gzip 流。那段字节不是 JSON，
-                     * `JSONObject()` 直接抛，`querySource` 于是返回 null，
-                     * 整条换源链路静默失败 —— 用户看到的正是「安卓端下不了，
-                     * 电脑端却行」。
+                     * `JSONObject()` 直接抛，整条换源链路静默失败 —— 用户看到的正是
+                     * 「安卓端下不了，电脑端却行」。
                      *
                      * 显式要 identity 之后，Cloudflare 直接回明文 JSON（237 字节）。
                      * 下面还有一层 gzip 兜底解压，双保险。
@@ -280,10 +448,19 @@ object Unblock {
                     if (range != null) setRequestProperty("range", range)
                 }
                 val code = conn.responseCode
+                val loc = conn.getHeaderField("location") ?: ""
                 if (code in 300..399) {
-                    val loc = conn.getHeaderField("location")
                     conn.disconnect()
-                    if (loc.isNullOrEmpty() || redirects >= 3) return null
+                    if (!follow || loc.isEmpty() || redirects >= 3) {
+                        // 不跟随的场合：把 3xx 原样回报，`Location` 就是直链
+                        return HttpResult(
+                            code = code,
+                            head = ByteArray(0),
+                            location = loc,
+                            contentRange = "",
+                            contentLength = 0L,
+                        )
+                    }
                     current = URL(URL(current), loc).toString()
                     redirects++
                     continue
@@ -296,6 +473,7 @@ object Unblock {
                 return HttpResult(
                     code = code,
                     head = head,
+                    location = loc,
                     contentRange = conn.getHeaderField("content-range") ?: "",
                     contentLength = (conn.getHeaderField("content-length") ?: "").toLongOrNull() ?: 0L,
                 )
@@ -324,16 +502,6 @@ object Unblock {
         java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(data)).use { it.readBytes() }
     } catch (_: Throwable) {
         null
-    }
-
-    private fun getText(url: String): String? {
-        val res = httpGet(url) ?: return null
-        if (res.code !in 200..299) return null
-        return try {
-            String(res.head, Charsets.UTF_8)
-        } catch (_: Throwable) {
-            null
-        }
     }
 
     private fun readHead(stream: java.io.InputStream, max: Int): ByteArray {
