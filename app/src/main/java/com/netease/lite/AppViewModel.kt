@@ -44,6 +44,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Request
+import org.json.JSONObject
 
 /**
  * 「全部歌曲」页一次拉多少首。
@@ -272,6 +274,90 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun notify(msg: String) {
         toast = msg
+    }
+
+    // ------------------------------------------------------------ 检查更新（1.2.5）
+    /** 「检查更新」拿到的最新 Release；null = 没在显示更新对话框。 */
+    data class UpdateInfo(
+        val current: String,
+        val latest: String,
+        val notes: String,
+        val url: String,
+    )
+
+    var updateInfo: UpdateInfo? by mutableStateOf(null)
+        private set
+    var updateChecking: Boolean by mutableStateOf(false)
+        private set
+
+    /** 当前安装包的 versionName（读 PackageManager，和关于页显示的同一个值）。 */
+    fun appVersionName(): String = runCatching {
+        val ctx = getApplication<Application>()
+        @Suppress("DEPRECATION")
+        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName
+    }.getOrNull() ?: "0.0.0"
+
+    /**
+     * 检查更新：从 GitHub 的 latest release 取版本号和更新说明。
+     *
+     * 安卓端**不在应用内下载**（APK 安装、签名、存储权限都归系统管，应用内下 APK
+     * 反而更容易出问题）；对话框里的「去下载」只是用系统浏览器打开 Release 页。
+     */
+    fun checkUpdate() {
+        if (updateChecking) return
+        updateChecking = true
+        notify("正在检查更新…")
+        viewModelScope.launch {
+            val r = runCatching { fetchLatestRelease() }
+            updateChecking = false
+            val info = r.getOrNull()
+            if (info == null) {
+                notify("检查更新失败：" + (r.exceptionOrNull()?.message ?: "网络错误"))
+                return@launch
+            }
+            val current = appVersionName()
+            if (compareVersion(info.latest, current) > 0) {
+                updateInfo = info.copy(current = current)
+            } else {
+                notify("已是最新版本（v$current）")
+            }
+        }
+    }
+
+    fun dismissUpdate() {
+        updateInfo = null
+    }
+
+    private suspend fun fetchLatestRelease(): UpdateInfo = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("https://api.github.com/repos/MaiMai0812/netease-lite-android/releases/latest")
+            .header("User-Agent", Http.UA)
+            .header("Accept", "application/vnd.github+json")
+            .build()
+        Client.http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("GitHub 返回 HTTP ${resp.code}")
+            val text = resp.body?.string() ?: throw IllegalStateException("响应为空")
+            val j = JSONObject(text)
+            val latest = j.optString("tag_name").replaceFirst(Regex("^v"), "")
+            val url = j.optString("html_url").ifEmpty {
+                "https://github.com/MaiMai0812/netease-lite-android/releases/latest"
+            }
+            UpdateInfo(current = "", latest = latest, notes = j.optString("body"), url = url)
+        }
+    }
+
+    /** a>b 返回 1，相等 0，a<b -1。 */
+    private fun compareVersion(a: String, b: String): Int {
+        fun parts(v: String) = v.replaceFirst(Regex("^v"), "")
+            .split('.', '-', '+')
+            .map { it.toIntOrNull() ?: 0 }
+        val pa = parts(a)
+        val pb = parts(b)
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val d = pa.getOrElse(i) { 0 } - pb.getOrElse(i) { 0 }
+            if (d != 0) return if (d > 0) 1 else -1
+        }
+        return 0
     }
 
     /** 正在加载的提示；null 表示不显示。 */

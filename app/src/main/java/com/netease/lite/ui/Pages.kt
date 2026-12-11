@@ -1737,6 +1737,12 @@ private fun AboutSettings(vm: AppViewModel) {
         checked = false,
         onClick = { open("https://github.com/MaiMai0812/netease-lite") },
     )
+    SettingRow(
+        title = "检查更新",
+        sub = if (vm.updateChecking) "正在检查…" else "从 GitHub 发布页检查新版本",
+        checked = false,
+        onClick = { vm.checkUpdate() },
+    )
     SettingRow(title = "恢复默认设置", sub = "皮肤与账号不受影响", checked = false, onClick = { vm.resetSettings() })
     Text(
         "网易云音乐 Lite · Android\n非官方客户端，仅供学习交流。",
@@ -1754,6 +1760,49 @@ private fun AboutSettings(vm: AppViewModel) {
                 TextButton(onClick = { vm.logout(); showLogout = false }) { Text("退出") }
             },
             dismissButton = { TextButton(onClick = { showLogout = false }) { Text("取消") } },
+        )
+    }
+
+    // 检查更新（1.2.5）：有新版本才弹。安卓端不在应用内下载 —— 「去下载」用系统
+    // 浏览器打开 GitHub Release 页，安装交给系统。
+    vm.updateInfo?.let { info ->
+        val notes = remember(info.notes) {
+            info.notes
+                .replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+                .replace(Regex("`([^`]+)`"), "$1")
+                .replace(Regex("^#{1,6}\\s*", RegexOption.MULTILINE), "")
+                .trim()
+                .ifEmpty { "这个版本没有填写更新说明。" }
+        }
+        AlertDialog(
+            onDismissRequest = { vm.dismissUpdate() },
+            title = { Text("发现新版本 v${info.latest}") },
+            text = {
+                Column(
+                    Modifier
+                        .heightIn(max = 400.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        notes,
+                        color = skin.text2,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "安卓端不在应用内下载安装包，点「去下载」会打开 GitHub 发布页。",
+                        color = skin.text3,
+                        fontSize = 11.5.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { open(info.url); vm.dismissUpdate() }) { Text("去下载") }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissUpdate() }) { Text("稍后再说") }
+            },
         )
     }
 }
