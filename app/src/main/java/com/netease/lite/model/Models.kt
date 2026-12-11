@@ -209,6 +209,8 @@ data class SongUrl(
     val level: String? = null,
     val type: String? = null,
     val md5: String? = null,
+    /** 音量增益（官方 ID3 的 volumeDelta 用它；取流接口没有时为 0）。 */
+    val gain: Double = 0.0,
     /** 只能听一小段（VIP 歌未登录时的试听）。 */
     val trial: Boolean = false,
     val playable: Boolean = false,

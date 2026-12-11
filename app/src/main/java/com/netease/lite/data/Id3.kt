@@ -116,25 +116,7 @@ object Id3 {
 
         text("TSSE", ENCODER)
 
-        if (cover != null && cover.isNotEmpty() && cover.size <= MAX_COVER_BYTES) {
-            val body = ByteArrayOutputStream()
-            body.write(0x00)                                        // 编码：APIC 的
-                                                                    // 描述串用 ISO-8859-1
-            // MIME 必须跟真实字节对上。官方那份写的是 `image/jpg`（少个 e），
-            // 这里也按官方的写法来 —— 用户是逐字节比的，而 `image/jpg` 虽然不标准，
-            // 各家播放器都认（它比 `image/jpeg` 只是少一个字母）。
-            body.write(mimeOf(cover).toByteArray(Charsets.ISO_8859_1))
-            body.write(0x00)                                        // MIME 结束
-            body.write(0x00)                                        // 图片类型 0 = 其他
-                                                                    // （官方写 0。原来我们
-                                                                    // 写 3「封面正面」，
-                                                                    // 语义上更准，但对齐
-                                                                    // 官方就得写 0）
-            body.write(0x00)                                        // 描述串为空，直接结束
-            body.write(cover)
-            frame(frames, "APIC", body.toByteArray())
-        }
-
+        // COMM 帧排在 TSSE 之后、文本帧之前（现行官方客户端 3.1.23 起就这样排）。
         if (comm != null) {
             val body = ByteArrayOutputStream()
             body.write(0x00)                                        // 编码 0
@@ -149,18 +131,24 @@ object Id3 {
         text("TALB", album)
         text("TIT2", title)
         text("TPE1", artistTag)
-        // TPE2 是「专辑艺术家」。官方那份把它写成和 TPE1 一样，多歌手时也是整串。
-        text("TPE2", albumArtist.ifEmpty { artist }.replace(" / ", "/"))
-        // TPOS 比 TRCK 早 —— 官方顺序如此。
-        // 碟号：官方写的是 `disc1 万籁拂旧尘`（碟名）或 `01`（纯数字），见 CommInfo.discText。
-        //
-        // 判据不能只看 `discNo > 0`：万一碟号没解析出来但蝶名拿到了（接口里
-        // `cd = "disc1 万籁拂旧尘"` 就是这种情况的高危形态），照样要写这一帧，
-        // 否则资源管理器「详细信息」里官方那份比我们多一行「集的一部分」（用户 m15041）。
+        // 现行官方那份文件里**没有 TPE2**（专辑艺术家），这里也不写 —— 逐字节对齐。
+        // TPOS 比 TRCK 早；碟号 `disc1 万籁拂旧尘` 原文照抄或补两位数字。
         if (discNo > 0 || !comm?.discText.isNullOrEmpty()) {
             text("TPOS", comm?.discText?.takeIf { it.isNotEmpty() } ?: discNo.toString().padStart(2, '0'))
         }
         if (trackNo > 0) text("TRCK", trackNo.toString())
+
+        // APIC 放**最后**（现行官方如此）。MIME 写 image/jpeg，图片类型字节写 0x06。
+        if (cover != null && cover.isNotEmpty() && cover.size <= MAX_COVER_BYTES) {
+            val body = ByteArrayOutputStream()
+            body.write(0x00)                                        // 编码：描述串用 ISO-8859-1
+            body.write(mimeOf(cover).toByteArray(Charsets.ISO_8859_1))
+            body.write(0x00)                                        // MIME 结束
+            body.write(0x06)                                        // 图片类型（现行官方 0x06，旧版 0x00）
+            body.write(0x00)                                        // 描述串为空
+            body.write(cover)
+            frame(frames, "APIC", body.toByteArray())
+        }
 
         val body = frames.toByteArray()
         // 留白：官方那两份实测 147 / 211 字节，具体数字是各自编码器写出来的，
@@ -214,12 +202,17 @@ object Id3 {
         val mvid: Long,
         val bitrate: Int,
         val durationMs: Long,
-        val gain: Double,
-        val alias: List<String>,
-        val transNames: List<String>,
+        /** 官方 ID3 的 `mp3DocId` —— 就是取流接口返回的 `md5`（拿不到时调用方传占位值）。 */
+        val mp3DocId: String = "",
+        /** 音量增益，官方字段名 `volumeDelta`（取不到真实增益传 0.0）。 */
+        val volumeDelta: Double = 0.0,
+        /** 付费标记，官方字段 `fee`（会员/付费曲一般是 1，免费 0）。 */
+        val fee: Int = 0,
+        val alias: List<String> = emptyList(),
+        val transNames: List<String> = emptyList(),
         /** `TPOS` 用的碟号文本（官方在合集里写 `disc1 万籁拂旧尘`），空则用数字。 */
         val discText: String = "",
-        /** 帧区之后补多少个 0。官方两份实测 147 / 211，取中间值即可 —— 它只是留白。 */
+        /** 帧区之后补多少个 0。官方现行那份是 1024，照它写。 */
         val padding: Int = 0,
     ) {
         /** 加密成官方那种 base64 串。 */
@@ -236,44 +229,50 @@ object Id3 {
                 .toByteArray(Charsets.ISO_8859_1)
         }
 
+        /** 官方那种 base64 串（ASCII 字符串）。写文件尾部 ID3v1 时要用前 6 个字符。 */
+        fun b64(): String = sealed().toString(Charsets.ISO_8859_1)
+
         /**
-         * 拼明文 JSON。
+         * 拼明文 JSON —— **现行官方客户端（3.1.23 起）的格式**。
          *
-         * 手拼而不是走 `org.json`：官方那份的键顺序是固定的（`format` `musicId`
-         * `musicName` `artist` `album` `albumId` `albumPicDocId` `albumPic` `mvId`
-         * `flag` `bitrate` `duration` `gain` `alias` `transNames`），`JSONObject`
-         * 在安卓上底层是 `LinkedHashMap` 会保序，但 `JSONObject.toString` 不做
-         * 转义风格的统一（官方把 `/` 写成 `\/`）—— 逐字节对齐只能自己拼。
+         * 与旧格式的关键差别（照官方文件逐字节抄）：
+         *   - 所有 id 都写成**字符串**（`musicId` / artist id / `albumId` /
+         *     `albumPicDocId` / `mvId`）。旧版是数字，新版解析器按字符串取，碰到
+         *     数字会判整段非法 → 文件被当成「外来文件」认不出。
+         *   - 多 `mp3DocId` / `fee` / `volumeDelta`，少 `flag`。
+         *   - **斜杠不转义**（官方明文是 `http://…`）。
+         *   - 键顺序：`musicId` 打头，`format` 放最后。
          */
         private fun json(): String {
             val sb = StringBuilder("music:{")
-            sb.append("\"format\":\"mp3\"")
-            sb.append(",\"musicId\":").append(musicId)
+            sb.append("\"musicId\":").append(quote(musicId.toString()))
             sb.append(",\"musicName\":").append(quote(musicName))
             sb.append(",\"artist\":[")
-            sb.append(artists.joinToString(",") { (n, id) -> "[${quote(n)},$id]" })
+            sb.append(artists.joinToString(",") { (n, id) -> "[${quote(n)},${quote(id.toString())}]" })
             sb.append(']')
+            sb.append(",\"albumId\":").append(quote(albumId.toString()))
             sb.append(",\"album\":").append(quote(album))
-            sb.append(",\"albumId\":").append(albumId)
-            sb.append(",\"albumPicDocId\":").append(albumPicDocId)
+            sb.append(",\"albumPicDocId\":").append(quote(albumPicDocId.toString()))
             sb.append(",\"albumPic\":").append(quote(albumPic))
-            sb.append(",\"mvId\":").append(mvid)
-            sb.append(",\"flag\":0")
             sb.append(",\"bitrate\":").append(bitrate)
+            sb.append(",\"mp3DocId\":").append(quote(mp3DocId))
             sb.append(",\"duration\":").append(durationMs)
-            sb.append(",\"gain\":").append(gain)
+            sb.append(",\"mvId\":").append(quote(if (mvid > 0) mvid.toString() else ""))
             sb.append(",\"alias\":").append(alias.joinToString(",", "[", "]") { quote(it) })
             sb.append(",\"transNames\":").append(transNames.joinToString(",", "[", "]") { quote(it) })
+            sb.append(",\"format\":\"mp3\"")
+            sb.append(",\"fee\":").append(fee)
+            sb.append(",\"volumeDelta\":").append(num(volumeDelta))
             sb.append('}')
             return sb.toString()
         }
 
+        /** 数字转成 JSON 数字：整数就不带 `.0`（官方 `volumeDelta` 可以是 `0` 或 `-10.2379`）。 */
+        private fun num(d: Double): String =
+            if (d == Math.floor(d) && !d.isInfinite() && !d.isNaN()) d.toLong().toString() else d.toString()
+
         /**
-         * JSON 字符串转义 —— **斜杠也转**。
-         *
-         * 官方那份里 `http://p1.music.126.net/…` 写成 `http:\/\/p1.music.126.net\/…`，
-         * 是 Java 系 JSON 库的默认行为（`escapeForwardSlash`）。不转的话两边明文
-         * 长度都不一样，密文自然也完全不同。
+         * JSON 字符串转义 —— **现行官方不转斜杠**，只转引号 / 反斜杠 / 控制符。
          */
         private fun quote(s: String): String {
             val sb = StringBuilder(s.length + 8)
@@ -282,7 +281,6 @@ object Id3 {
                 when (c) {
                     '"' -> sb.append("\\\"")
                     '\\' -> sb.append("\\\\")
-                    '/' -> sb.append("\\/")
                     '\n' -> sb.append("\\n")
                     '\r' -> sb.append("\\r")
                     '\t' -> sb.append("\\t")
@@ -312,10 +310,7 @@ object Id3 {
     }
 
     /**
-     * 按文件头魔数判断封面格式。
-     *
-     * 官方那份写 `image/jpg`，这里跟着写 —— 它和 `image/jpeg` 是同一个格式的两种
-     * 拼法，`image/jpg` 虽然不在 IANA 表里，各家播放器都认。
+     * 按文件头魔数判断封面格式。JPEG 写规范的 `image/jpeg`（现行官方就这么写）。
      */
     private fun mimeOf(cover: ByteArray): String {
         fun at(i: Int) = cover[i].toInt() and 0xFF
@@ -330,7 +325,26 @@ object Id3 {
         ) {
             return "image/webp"
         }
-        return "image/jpg"
+        return "image/jpeg"
+    }
+
+    /**
+     * 文件**末尾**的 128 字节 ID3v1 标签（现行官方客户端会写）。
+     *
+     * 注释域（第 97…126 字节）= `"163 key(Don't modify):"` + base64 前 6 个字符，
+     * 后面补 `00 02`，genre 字节 `ff`。解不出完整 JSON（30 字节装不下），官方
+     * app 主要拿它当「这是网易自己下的文件」的旁证；为逐字节对齐照样补上。
+     */
+    fun tail(comm: CommInfo): ByteArray {
+        val t = ByteArray(128)
+        t[0] = 'T'.code.toByte(); t[1] = 'A'.code.toByte(); t[2] = 'G'.code.toByte()
+        val comment = (COMM_PREFIX + comm.b64().take(6)).take(28)
+        val cb = comment.toByteArray(Charsets.ISO_8859_1)
+        System.arraycopy(cb, 0, t, 97, cb.size)
+        t[125] = 0x00
+        t[126] = 0x02
+        t[127] = 0xFF.toByte()
+        return t
     }
 
     /**

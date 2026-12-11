@@ -355,6 +355,7 @@ object Endpoints {
             type = textOrNull(d, "type"),
             fee = if (d.has("fee")) d.optInt("fee") else null,
             md5 = textOrNull(d, "md5"),
+            gain = d.optDouble("gain", 0.0),
             // 只有试听片段（非会员点会员曲）必须能认出来：把 30 秒试听当整首播
             // 比直接失败更糟 —— 用户以为听上了。
             trial = trial != null,
@@ -379,6 +380,7 @@ object Endpoints {
             level = textOrNull(d, "level"),
             type = textOrNull(d, "type"),
             md5 = textOrNull(d, "md5"),
+            gain = d.optDouble("gain", 0.0),
             trial = d.optJSONObject("freeTrialInfo") != null,
             playable = link != null,
         )

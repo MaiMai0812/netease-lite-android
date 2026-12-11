@@ -384,6 +384,13 @@ class Downloader(
             ),
         ) + ext
 
+        // COMM 内容只算一次：头部 ID3v2.3 与尾部 ID3v1 共用同一份 base64。
+        // 换源拿不到网易的 md5 时 commOf 会用 id+br+duration 的 md5 占位。
+        val commInfo = if (s.type == "flac") null else runCatching {
+            commOf(task, discNo, s.br, discText = discText, md5 = s.md5, gain = s.gain)
+        }.getOrNull()
+        val tailBytes = commInfo?.let { Id3.tail(it) }
+
         // 断点续传的落点：**应用私有目录**里的一份 .part（m00001 第①点）。
         //
         // 为什么不直接往 MediaStore / SAF 的目标文件里续写：
@@ -544,9 +551,9 @@ class Downloader(
                                     discNo = discNo,
                                     cover = cover,
                                     // COMM 帧：官方 app 靠这段认「这是我自己下的文件」。
-                                    comm = runCatching { commOf(task, discNo, s.br)?.copy(discText = discText) }
-                                        .getOrNull(),
-                                    padding = 128,
+                                    comm = commInfo,
+                                    // 现行官方标签尾巴留白 1024 字节，照写。
+                                    padding = 1024,
                                 )
                             }.getOrNull()
                         }
@@ -680,7 +687,12 @@ class Downloader(
                     }
                     try {
                         java.io.FileInputStream(partFile).use { input ->
-                            sink.stream.use { out -> input.copyTo(out, 64 * 1024) }
+                            sink.stream.use { out ->
+                                input.copyTo(out, 64 * 1024)
+                                // 音频写完后补上文件末尾的 128 字节 ID3v1（现行官方就是这么收尾的）。
+                                // 补在最终文件上、不动 .part，断点续传的字节账目不受影响。
+                                if (tailBytes != null) out.write(tailBytes)
+                            }
                         }
                     } catch (e: Exception) {
                         runCatching { sink.stream.close() }
@@ -943,10 +955,19 @@ class Downloader(
      *     要么解码整首歌做 EBU R128 响度分析才能算出来。这里写 0 并在注释里认账：
      *     官方 app 靠 `musicId` 认文件，`gain` 只影响音量归一化，写 0 不会让它不认。
      */
-    private fun commOf(task: Task, discNo: Int, br: Int, discText: String = ""): Id3.CommInfo {
+    private fun commOf(
+        task: Task,
+        discNo: Int,
+        br: Int,
+        discText: String = "",
+        md5: String? = null,
+        gain: Double = 0.0,
+    ): Id3.CommInfo {
         val pic = task.cover.replaceFirst(Regex("^https://"), "http://")
             .replace(Regex("\\?.*$"), "")
         val docId = Regex("/(\\d+)\\.[A-Za-z0-9]+$").find(pic)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        // 官方 ID3 的 mp3DocId 就是取流接口返回的 md5；换源拿不到，用 id+br+duration 的 md5 占位。
+        val mp3DocId = md5?.takeIf { it.isNotEmpty() } ?: md5Hex("${task.songId}:$br:${task.duration}")
         return Id3.CommInfo(
             musicId = task.songId,
             musicName = task.name,
@@ -958,13 +979,20 @@ class Downloader(
             mvid = task.mvid,
             bitrate = br,
             durationMs = task.duration,
-            gain = 0.0,
+            mp3DocId = mp3DocId,
+            // 官方字段 volumeDelta：取不到真实响度增益就 0（只影响音量归一化，不影响识别）。
+            volumeDelta = gain,
+            fee = if (task.vip) 1 else 0,
             alias = task.alias,
             transNames = emptyList(),
             // 碟名原文给 TPOS 帧用（`disc1 万籁拂旧尘`）；单碟专辑这里是空串。
             discText = discText,
-            padding = 128,
         )
+    }
+
+    private fun md5Hex(s: String): String {
+        val d = java.security.MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
+        return d.joinToString("") { "%02x".format(it) }
     }
 
     /**
