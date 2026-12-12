@@ -341,7 +341,7 @@ class Downloader(
             val tail = if (why != null) "（$why）" else ""
             val msg = when {
                 vipDenied && !Unblock.enabled ->
-                    "需要会员或付费，无法下载 —— 可在 设置 →「会员曲目换源播放」里打开换源"
+                    "需要会员或付费，无法下载 —— 可在 设置 →「歌曲源」里打开换源"
                 vipDenied -> "需要会员或付费，换源也没找到这首歌的可用音频$tail"
                 !lastMsg.contains("已下架") && Unblock.enabled ->
                     "换源也没找到可用的音频$tail，网易这边同样没有直链（可能已下架或仅限会员）"

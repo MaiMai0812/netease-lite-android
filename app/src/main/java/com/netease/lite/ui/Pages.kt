@@ -1412,12 +1412,6 @@ private fun PlaySettings(vm: AppViewModel) {
         onChange = { vm.updateAutoSkip(it) },
     )
     SettingSwitch(
-        title = "会员曲目换源播放",
-        sub = "会员/付费曲放不了时，改从第三方音源取同一首歌的音频来播。听到的不是网易的音频",
-        checked = vm.unblockVip,
-        onChange = { vm.updateUnblockVip(it) },
-    )
-    SettingSwitch(
         title = "启动时自动签到",
         sub = "打开应用就顺手把每日签到点掉",
         checked = vm.autoCheckin,
