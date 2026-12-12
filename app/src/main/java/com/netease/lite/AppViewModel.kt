@@ -496,6 +496,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // 换源开关要在任何一次取流之前就位：`Unblock.enabled` 是进程级静态量，
         // 冷启动后默认 false，不能等用户进设置页点一下才生效（1.2.0）。
         com.netease.lite.api.Unblock.enabled = prefs.unblockVip
+        // 换源渠道列表同理：`Unblock.activeSources` 也是进程级静态量，必须在
+        // 第一次取流之前灌进去，否则用户上次删掉的源这一轮又会被尝试（1.2.5）。
+        com.netease.lite.api.Unblock.setSources(
+            com.netease.lite.api.Unblock.parseJson(prefs.songSources)
+        )
         recent.addAll(songsFromJsonArray(prefs.recent))
         // 本地索引是上次退出时留下的，启动就把它读进来（用户 m05071 第②点）：
         // 侧栏「已下载音乐」的角标不用等进过那一页才显示，进页面时 loadDownloads
@@ -819,6 +824,72 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun updateAutoSkip(v: Boolean) { autoSkip = v; prefs.autoSkip = v }
     // prefs.unblockVip 的 setter 会顺带把 Unblock.enabled 写掉，所以这里只写 prefs
     fun updateUnblockVip(v: Boolean) { unblockVip = v; prefs.unblockVip = v }
+
+    // ------------------------------------------------------------ 换源渠道（1.2.5）
+
+    /**
+     * 当前渠道列表，给设置页渲染用。
+     *
+     * 为什么在 ViewModel 里另存一份：`Unblock.getSources()` 是普通 List，
+     * Compose 观察不到它的变化；拨开关后界面必须当场重画，所以这里用
+     * `mutableStateOf` 包一层，每次改完都从 Unblock 拉一次新的。
+     */
+    var songSources: List<com.netease.lite.api.Unblock.Source> by mutableStateOf(
+        com.netease.lite.api.Unblock.getSources()
+    )
+        private set
+
+    /** 改完统一走这里：先写 Prefs（会同步到 Unblock），再把状态拉回来。 */
+    private fun commitSources(list: List<com.netease.lite.api.Unblock.Source>) {
+        prefs.songSources = com.netease.lite.api.Unblock.toJson(list)
+        songSources = com.netease.lite.api.Unblock.getSources()
+    }
+
+    fun toggleSource(id: String) {
+        commitSources(songSources.map { if (it.id == id) it.copy(enabled = !it.enabled) else it })
+    }
+
+    /** 删一条。内置源不允许删（与桌面版一致），只剩一条时也不删。 */
+    fun deleteSource(id: String) {
+        val target = songSources.firstOrNull { it.id == id } ?: return
+        if (target.builtin) return
+        val rest = songSources.filter { it.id != id }
+        if (rest.isEmpty()) return
+        commitSources(rest)
+    }
+
+    /**
+     * 加一条自定义源。返回 false = 参数不合格（地址不是 http(s) 或没有 `{id}`）。
+     *
+     * `{id}` 是硬要求：没有它就没法把歌曲 id 塞进去，这条源永远问不出东西来。
+     */
+    fun addSource(name: String, url: String, kind: String): Boolean {
+        val u = url.trim()
+        if (!u.startsWith("http://") && !u.startsWith("https://")) return false
+        if (!u.contains("{id}")) return false
+        val list = songSources.toMutableList()
+        var sid = "custom-" + System.currentTimeMillis().toString(36)
+        while (list.any { it.id == sid }) sid += "x"
+        val fallback = "自定义 " + (list.count { !it.builtin } + 1)
+        list.add(
+            com.netease.lite.api.Unblock.Source(
+                id = sid,
+                name = name.trim().ifEmpty { fallback },
+                kind = if (kind == "json") "json" else "meting",
+                url = u,
+                enabled = true,
+                builtin = false,
+            )
+        )
+        commitSources(list)
+        return true
+    }
+
+    /** 恢复内置三源（全部启用）。 */
+    fun resetSources() {
+        commitSources(com.netease.lite.api.Unblock.builtinDefaults())
+    }
+
     fun updateStartPage(v: String) { startPage = v; prefs.startPage = v }
     fun updateCacheMax(v: Int) { cacheMax = v; prefs.cacheMax = v }
     fun updateDownloadQuality(v: String) { downloadQuality = v; prefs.downloadQuality = v }

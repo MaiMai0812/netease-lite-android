@@ -1340,6 +1340,7 @@ fun SettingsPage(vm: AppViewModel) {
     val pages = listOf(
         "play" to "播放",
         "download" to "下载",
+        "songsrc" to "歌曲源",
         "look" to "外观",
         "side" to "侧边栏",
         "about" to "关于",
@@ -1369,6 +1370,7 @@ fun SettingsPage(vm: AppViewModel) {
             when (page) {
                 "play" -> PlaySettings(vm)
                 "download" -> DownloadSettings(vm)
+                "songsrc" -> SourceSettings(vm)
                 "look" -> LookSettings(vm)
                 "side" -> SideSettings(vm)
                 else -> AboutSettings(vm)
@@ -1693,6 +1695,167 @@ private fun SideSettings(vm: AppViewModel) {
             sub = "",
             checked = key !in vm.sideHidden,
             onChange = { vm.toggleSideItem(key) },
+        )
+    }
+}
+
+// ------------------------------------------------------------------ 设置：歌曲源
+
+/**
+ * 歌曲源（1.2.5，与桌面版 `page_songsrc` 同一套内容）。
+ *
+ * 这里只做三件事：总开关、逐条启停、增删自定义渠道。换源本身在
+ * [com.netease.lite.api.Unblock] 里 —— 界面上不出现「解锁」「破解」这类承诺，
+ * 但必须说清楚听到的不是网易的音频，否则用户会以为音质/版权问题已经解决。
+ */
+@Composable
+private fun SourceSettings(vm: AppViewModel) {
+    var showAdd by remember { mutableStateOf(false) }
+    var delId by remember { mutableStateOf("") }
+
+    GroupTitle("总开关")
+    SettingSwitch(
+        title = "会员曲目换源播放",
+        sub = "会员/付费曲放不了时，改从第三方音源取同一首歌的音频来播。听到的不是网易的音频",
+        checked = vm.unblockVip,
+        onChange = { vm.updateUnblockVip(it) },
+    )
+
+    GroupTitle("渠道")
+    Text(
+        "按列表顺序依次尝试，某条挂了自动换下一条；同一档位会取体积最大的那条（避免把 30 秒试听当整首）。",
+        color = skin.text3,
+        fontSize = 11.5.sp,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+    )
+    for (s in vm.songSources) {
+        // 只显示主机名：完整地址很长，一行放不下会把开关挤出去（桌面版同样只取 host）。
+        val host = remember(s.url) {
+            runCatching {
+                java.net.URI(s.url.replace("{id}", "0").replace("{br}", "320")).host
+            }.getOrNull().orEmpty()
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(s.name, color = skin.text0, fontSize = 14.sp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (s.builtin) "内置" else "自定义",
+                        color = if (s.builtin) skin.text3 else skin.accent,
+                        fontSize = 10.sp,
+                    )
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    (if (s.kind == "json") "JSON 接口" else "Meting 兼容") +
+                        if (host.isNotEmpty()) " · $host" else "",
+                    color = skin.text3,
+                    fontSize = 11.5.sp,
+                )
+                Text(
+                    s.url,
+                    color = skin.text3,
+                    fontSize = 10.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Switch(checked = s.enabled, onCheckedChange = { vm.toggleSource(s.id) })
+            // 内置源不给删：删掉再想加回来得手抄地址，而它本来就是「兜底三源」。
+            if (!s.builtin) {
+                TextButton(onClick = { delId = s.id }) { Text("删除", fontSize = 12.sp) }
+            }
+        }
+    }
+
+    Row(
+        Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        PillButton("添加渠道", primary = true) { showAdd = true }
+        PillButton("恢复内置三源") { vm.resetSources() }
+    }
+    Text(
+        "第三方公益接口随时可能挂或改协议，换源只在这首歌本来放不了时兜底，不会影响能正常播放的歌。",
+        color = skin.text3,
+        fontSize = 11.5.sp,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+    )
+
+    if (showAdd) {
+        var name by remember { mutableStateOf("") }
+        var url by remember { mutableStateOf("") }
+        var kind by remember { mutableStateOf("meting") }
+        var err by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAdd = false },
+            title = { Text("添加渠道") },
+            text = {
+                Column {
+                    Text(
+                        "支持 Meting 兼容接口（type=url，302 到直链）或返回 JSON {\"url\":\"…\"} 的接口。地址里必须带 {id} 占位符。",
+                        color = skin.text3,
+                        fontSize = 11.5.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        singleLine = true,
+                        placeholder = { Text("名称（如 我的 Meting）", fontSize = 13.sp) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        singleLine = true,
+                        placeholder = { Text("https://example.com/meting/?server=netease&type=url&id={id}", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PillButton("Meting 兼容", primary = kind == "meting") { kind = "meting" }
+                        PillButton("JSON 接口", primary = kind == "json") { kind = "json" }
+                    }
+                    if (err.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(err, color = skin.accent, fontSize = 11.5.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    when {
+                        !url.trim().startsWith("http://") && !url.trim().startsWith("https://") ->
+                            err = "先填一个 http(s) 地址"
+                        !url.contains("{id}") ->
+                            err = "地址里要有 {id} 占位符（会替换成歌曲 id）"
+                        vm.addSource(name, url, kind) -> showAdd = false
+                        else -> err = "添加失败，检查地址"
+                    }
+                }) { Text("添加") }
+            },
+            dismissButton = { TextButton(onClick = { showAdd = false }) { Text("取消") } },
+        )
+    }
+
+    if (delId.isNotEmpty()) {
+        val target = vm.songSources.firstOrNull { it.id == delId }
+        AlertDialog(
+            onDismissRequest = { delId = "" },
+            title = { Text("删除渠道？") },
+            text = { Text("「${target?.name ?: "这条渠道"}」会从列表里移除，之后换源不再尝试它。") },
+            confirmButton = {
+                TextButton(onClick = { vm.deleteSource(delId); delId = "" }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { delId = "" }) { Text("取消") } },
         )
     }
 }

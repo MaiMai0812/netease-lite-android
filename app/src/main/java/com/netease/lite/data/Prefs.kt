@@ -182,6 +182,22 @@ class Prefs(context: Context) {
             com.netease.lite.api.Unblock.enabled = v
         }
 
+    /**
+     * 换源渠道列表（1.2.5，与桌面版 `settings.songSources` 同一套字段）。
+     *
+     * 存 JSON 数组字符串：SharedPreferences 只支持基本类型，而这份列表要能
+     * 表达 id / 名称 / 类型 / 地址模板 / 是否启用 / 是否内置六项。
+     *
+     * 写入时同步到 [com.netease.lite.api.Unblock.setSources]，让增删改当场生效；
+     * 坏数据或空串由 [com.netease.lite.api.Unblock.parseJson] 回落内置三源。
+     */
+    var songSources: String
+        get() = sp.getString(K_SONG_SOURCES, "") ?: ""
+        set(v) {
+            sp.edit { putString(K_SONG_SOURCES, v) }
+            com.netease.lite.api.Unblock.setSources(com.netease.lite.api.Unblock.parseJson(v))
+        }
+
     /** 启动时打开的页面。空串 = 上次离开的那一页。 */
     var startPage: String
         get() = sp.getString(K_START_PAGE, "daily") ?: "daily"
@@ -327,6 +343,8 @@ class Prefs(context: Context) {
         private const val K_AUTO_CHECKIN = "auto_checkin"
         private const val K_AUTO_SKIP = "auto_skip"
         private const val K_UNBLOCK_VIP = "unblock_vip"
+        /** 换源渠道列表（JSON 数组，1.2.5 起可在设置里增删）。 */
+        private const val K_SONG_SOURCES = "song_sources"
         private const val K_START_PAGE = "start_page"
         private const val K_CACHE_MAX = "cache_max"
         private const val K_DL_QUALITY = "dl_quality"

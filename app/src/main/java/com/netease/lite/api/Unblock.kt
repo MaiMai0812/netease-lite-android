@@ -72,30 +72,144 @@ import java.net.URL
  */
 object Unblock {
 
-    /** 每个音源一条。`kind` 决定怎么解析响应，见 [querySource]。 */
-    private data class Source(
-        /** 诊断与提示用的稳定标识，也是 [SongUrl.src] 之外的 `unblockSource`。 */
+    /**
+     * 每个音源一条（1.2.5 起可在设置里增删，与桌面版同一套模型）。
+     *
+     * 自定义源统一用**地址模板**：`{id}` 换成歌曲 id，`{br}` 换成码率（可选）。
+     * 这样用户加的 Meting / JSON 接口都走同一套逻辑，不需要改代码 ——
+     * 桌面端 `electron/api/unblock.js` 的 `BUILTIN_SOURCES` 就是同一份定义。
+     * `kind` 决定怎么解析响应，见 [querySource]。
+     */
+    data class Source(
+        /** 诊断与提示用的稳定标识，也是去重键。 */
         val id: String,
+        val name: String,
         /** 'json' = gdstudio；'meting' = Meting 兼容接口（302 / 200+JSON）。 */
         val kind: String,
-        val build: (id: Long, br: String) -> String,
+        /** 地址模板，必须含 `{id}`。 */
+        val url: String,
+        val enabled: Boolean = true,
+        val builtin: Boolean = false,
     )
 
-    private val SOURCES: List<Source> = listOf(
+    /** 内置三源。顺序即尝试顺序，与桌面版逐字一致。 */
+    val BUILTIN_SOURCES: List<Source> = listOf(
         Source(
             id = "gdstudio",
+            name = "GD Studio",
             kind = "json",
-        ) { id, br -> "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id=$id&br=$br" },
+            url = "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id={id}&br={br}",
+            builtin = true,
+        ),
         Source(
             id = "injiahow",
+            name = "Injiahow（Meting）",
             // Meting 的 302 后面是音频本体，绝不能跟随
             kind = "meting",
-        ) { id, _ -> "https://api.injahow.cn/meting/?server=netease&type=url&id=$id" },
+            url = "https://api.injiahow.cn/meting/?server=netease&type=url&id={id}",
+            builtin = true,
+        ),
         Source(
             id = "qijieya",
+            name = "Qijieya（Meting）",
             kind = "meting",
-        ) { id, _ -> "https://api.qijieya.cn/meting/?server=netease&type=url&id=$id" },
+            url = "https://api.qijieya.cn/meting/?server=netease&type=url&id={id}",
+            builtin = true,
+        ),
     )
+
+    private val KINDS = setOf("json", "meting")
+
+    /** 内置源的默认形态（全部启用）。设置页「恢复内置三源」也用它。 */
+    fun builtinDefaults(): List<Source> = BUILTIN_SOURCES.map { it.copy(enabled = true) }
+
+    /** 当前生效的源列表（含被用户停用的，顺序即尝试顺序）。 */
+    @Volatile
+    private var activeSources: List<Source> = builtinDefaults()
+
+    /** 过滤非法项、去重、补默认值。空列表回落内置三源。 */
+    private fun normalize(list: List<Source>?): List<Source> {
+        if (list.isNullOrEmpty()) return builtinDefaults()
+        val out = ArrayList<Source>()
+        val seen = HashSet<String>()
+        list.forEachIndexed { i, raw ->
+            val url = raw.url.trim()
+            if (!url.startsWith("http://") && !url.startsWith("https://")) return@forEachIndexed
+            val id = raw.id.trim().ifEmpty { "custom-$i" }
+            if (!seen.add(id)) return@forEachIndexed
+            out.add(
+                raw.copy(
+                    id = id,
+                    name = raw.name.trim().ifEmpty { "源 ${i + 1}" }.take(40),
+                    kind = if (raw.kind in KINDS) raw.kind else "meting",
+                    url = url,
+                )
+            )
+        }
+        return out.ifEmpty { builtinDefaults() }
+    }
+
+    /**
+     * 覆盖当前源列表（[com.netease.lite.AppViewModel] 从 [com.netease.lite.data.Prefs]
+     * 读出来交给这里）。传空 / 非法时回落到内置三源 —— 用户把源全删光不该等于把
+     * 功能弄坏。
+     */
+    fun setSources(list: List<Source>?) {
+        activeSources = normalize(list)
+    }
+
+    /** 给设置页 / 诊断用的一份拷贝。 */
+    fun getSources(): List<Source> = activeSources
+
+    /** 本次真正要试的源（停用的跳过）。 */
+    private fun enabledSources(): List<Source> = activeSources.filter { it.enabled }
+
+    /** 把 `{id}` / `{br}` 填进地址模板。 */
+    private fun buildUrl(source: Source, songId: Long, br: String): String =
+        source.url.replace("{id}", songId.toString()).replace("{br}", br)
+
+    /** SharedPreferences 里存的是 JSON 字符串，这里解析成列表（坏数据回落内置三源）。 */
+    fun parseJson(raw: String?): List<Source> {
+        if (raw.isNullOrBlank()) return builtinDefaults()
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<Source>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(
+                    Source(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        kind = o.optString("kind", "meting"),
+                        url = o.optString("url"),
+                        enabled = o.optBoolean("enabled", true),
+                        builtin = o.optBoolean("builtin", false),
+                    )
+                )
+            }
+            normalize(out)
+        } catch (_: Throwable) {
+            builtinDefaults()
+        }
+    }
+
+    /** 反向：列表存成 JSON 字符串。 */
+    fun toJson(list: List<Source>): String {
+        val arr = JSONArray()
+        for (s in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("kind", s.kind)
+                    put("url", s.url)
+                    put("enabled", s.enabled)
+                    put("builtin", s.builtin)
+                }
+            )
+        }
+        return arr.toString()
+    }
 
     /**
      * 每个音质档位依次尝试的换源码率，数字是接口自己的 `br` 单位（kbps）。
@@ -180,7 +294,7 @@ object Unblock {
         for (br in order) {
             // 这一档把所有源都问一遍，最后挑体积最大的那条 —— 先回不代表更完整。
             val probed = ArrayList<Probed>()
-            for (source in SOURCES) {
+            for (source in enabledSources()) {
                 val got = querySource(source, id, br) ?: continue
                 val p = probeSource(got, wantType) ?: continue
                 probed.add(p)
@@ -260,7 +374,7 @@ object Unblock {
      * 是全都试完之后的状态。
      */
     private fun querySource(source: Source, songId: Long, wantBr: String): Raw? {
-        val url = source.build(songId, wantBr)
+        val url = buildUrl(source, songId, wantBr)
         // Meting 的 302 指向音频本体：跟随就等于把整首 mp3 拉下来
         val follow = source.kind != "meting"
         val res = httpGet(url, follow = follow)
